@@ -31,3 +31,6 @@ Thumbs.db
 
 # Ignore CSV exports/raw telemetry
 *.csv
+
+# Ignore ibt exports/raw telemetry
+*.ibt
