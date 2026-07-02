@@ -784,7 +784,8 @@ class MainWindow(QMainWindow):
                 x_data, self.throttle_data)
             _, brake_plot = self._decimate_xy_for_render(
                 x_data, self.brake_data)
-            _, gear_plot = self._decimate_xy_for_render(x_data, self.gear_data)
+            _, gear_plot = self._decimate_xy_for_render(
+                x_data, self._gear_series_for_plot(self.gear_data))
             _, rpm_plot = self._decimate_xy_for_render(x_data, self.rpm_data)
             _, steer_plot = self._decimate_xy_for_render(
                 x_data, self.steer_data)
@@ -1011,6 +1012,7 @@ class MainWindow(QMainWindow):
                     0] * len(pts)
                 ys_gear = [p[4] for p in pts] if has_extended_telemetry else [
                     0] * len(pts)
+                ys_gear = self._gear_series_for_plot(ys_gear)
                 ys_rpm = [p[6] for p in pts] if has_rpm else [0] * len(pts)
                 ys_steer = [p[7] for p in pts] if has_steer else [0] * len(pts)
 
@@ -1521,6 +1523,31 @@ class MainWindow(QMainWindow):
             return self.dist_data
         return self.time_data
 
+    def _gear_series_for_plot(self, gear_values):
+        """Prépare la série de rapport pour l'affichage en masquant le point mort (0).
+
+        Les zéros sont remplacés par le dernier rapport non nul pour éviter
+        les coupures visuelles de la courbe pendant les passages de vitesse.
+        """
+        if not gear_values:
+            return []
+
+        raw = [float(g) for g in gear_values]
+        non_zero = [g for g in raw if g != 0.0]
+        if not non_zero:
+            return [np.nan] * len(raw)
+
+        first_non_zero = non_zero[0]
+        bridged = []
+        last = first_non_zero
+        for g in raw:
+            if g == 0.0:
+                bridged.append(last)
+            else:
+                last = g
+                bridged.append(g)
+        return bridged
+
     def on_xaxis_changed(self):
         """Bascule l'axe X entre temps et distance et redessine."""
         new_mode = "distance" if self.radio_dist.isChecked() else "time"
@@ -1534,7 +1561,8 @@ class MainWindow(QMainWindow):
             self.line_speed.set_data(x_data, self.speed_data)
             self.line_throttle.set_data(x_data, self.throttle_data)
             self.line_brake.set_data(x_data, self.brake_data)
-            self.line_gear.set_data(x_data, self.gear_data)
+            self.line_gear.set_data(
+                x_data, self._gear_series_for_plot(self.gear_data))
             self.line_rpm.set_data(x_data, self.rpm_data)
             self.line_steer.set_data(x_data, self.steer_data)
             self.ax_bottom.set_xlim(0, max(10, x_data[-1] + 1))
@@ -1564,23 +1592,44 @@ class MainWindow(QMainWindow):
 
             def safe_get_all(key):
                 try:
-                    return ibt.get_all(key)
+                    v = ibt.get_all(key)
+                    if v is None:
+                        return []
+                    try:
+                        return list(v)
+                    except Exception:
+                        return v
                 except Exception:
-                    return None
+                    return []
 
-            times = safe_get_all('SessionTime') or safe_get_all('Time') or []
-            laps = safe_get_all('Lap') or []
-            speed = safe_get_all('Speed') or []
-            throttle = safe_get_all('Throttle') or []
-            brake = safe_get_all('Brake') or []
-            gear = safe_get_all('Gear') or []
-            lapdist = safe_get_all('LapDist') or []
-            rpm = safe_get_all('RPM') or []
-            steer = safe_get_all('SteeringWheelAngle') or []
-            lat = safe_get_all('Lat') or []
-            lon = safe_get_all('Lon') or []
-            onpit = safe_get_all('OnPitRoad') or []
-            track_surface = safe_get_all('PlayerTrackSurface') or []
+            def first_available(*keys):
+                for k in keys:
+                    vals = safe_get_all(k)
+                    try:
+                        if len(vals) > 0:
+                            return vals, k
+                    except Exception:
+                        pass
+                return [], None
+
+            times, _ = first_available('SessionTime', 'Time')
+            laps, _ = first_available('Lap')
+            speed, _ = first_available('Speed')
+            throttle, _ = first_available('Throttle')
+            brake, _ = first_available('Brake')
+            gear, _ = first_available('Gear')
+            lapdist, _ = first_available('LapDist')
+            rpm, _ = first_available('RPM')
+            steer, steer_key = first_available(
+                'SteeringWheelAngle', 'SteeringWheelAngleDeg', 'Steer')
+            lat, _ = first_available('Lat')
+            lon, _ = first_available('Lon')
+            onpit, _ = first_available('OnPitRoad')
+            track_surface, _ = first_available('PlayerTrackSurface')
+
+            if steer_key is None:
+                print(
+                    "⚠️ Aucun canal volant détecté dans ce .ibt (SteeringWheelAngle/SteeringWheelAngleDeg/Steer).")
 
             # grouper par numéro de tour
             sessions = {}
@@ -1600,6 +1649,10 @@ class MainWindow(QMainWindow):
                 d = float(lapdist[i]) if i < len(lapdist) else 0.0
                 rp = float(rpm[i]) if i < len(rpm) else 0.0
                 st = float(steer[i]) if i < len(steer) else 0.0
+                # Le canal iRacing SteeringWheelAngle est en radians.
+                # Le graphe UI est en degrés pour le live, on aligne l'import.
+                if steer_key == 'SteeringWheelAngle':
+                    st = math.degrees(st)
                 la = float(lat[i]) if i < len(lat) else 0.0
                 lo = float(lon[i]) if i < len(lon) else 0.0
                 pit_flag = bool(onpit[i]) if i < len(onpit) else False
@@ -1702,23 +1755,44 @@ class MainWindow(QMainWindow):
 
             def safe_get_all(key):
                 try:
-                    return ibt.get_all(key)
+                    v = ibt.get_all(key)
+                    if v is None:
+                        return []
+                    try:
+                        return list(v)
+                    except Exception:
+                        return v
                 except Exception:
-                    return None
+                    return []
 
-            times = safe_get_all('SessionTime') or safe_get_all('Time') or []
-            laps = safe_get_all('Lap') or []
-            speed = safe_get_all('Speed') or []
-            throttle = safe_get_all('Throttle') or []
-            brake = safe_get_all('Brake') or []
-            gear = safe_get_all('Gear') or []
-            lapdist = safe_get_all('LapDist') or []
-            rpm = safe_get_all('RPM') or []
-            steer = safe_get_all('SteeringWheelAngle') or []
-            lat = safe_get_all('Lat') or []
-            lon = safe_get_all('Lon') or []
-            onpit = safe_get_all('OnPitRoad') or []
-            track_surface = safe_get_all('PlayerTrackSurface') or []
+            def first_available(*keys):
+                for k in keys:
+                    vals = safe_get_all(k)
+                    try:
+                        if len(vals) > 0:
+                            return vals, k
+                    except Exception:
+                        pass
+                return [], None
+
+            times, _ = first_available('SessionTime', 'Time')
+            laps, _ = first_available('Lap')
+            speed, _ = first_available('Speed')
+            throttle, _ = first_available('Throttle')
+            brake, _ = first_available('Brake')
+            gear, _ = first_available('Gear')
+            lapdist, _ = first_available('LapDist')
+            rpm, _ = first_available('RPM')
+            steer, steer_key = first_available(
+                'SteeringWheelAngle', 'SteeringWheelAngleDeg', 'Steer')
+            lat, _ = first_available('Lat')
+            lon, _ = first_available('Lon')
+            onpit, _ = first_available('OnPitRoad')
+            track_surface, _ = first_available('PlayerTrackSurface')
+
+            if steer_key is None:
+                print(
+                    "⚠️ Aucun canal volant détecté dans ce .ibt (SteeringWheelAngle/SteeringWheelAngleDeg/Steer).")
 
             sessions = {}
             sessions_last_pit = {}
@@ -1737,6 +1811,8 @@ class MainWindow(QMainWindow):
                 d = float(lapdist[i]) if i < len(lapdist) else 0.0
                 rp = float(rpm[i]) if i < len(rpm) else 0.0
                 st = float(steer[i]) if i < len(steer) else 0.0
+                if steer_key == 'SteeringWheelAngle':
+                    st = math.degrees(st)
                 la = float(lat[i]) if i < len(lat) else 0.0
                 lo = float(lon[i]) if i < len(lon) else 0.0
                 pit_flag = bool(onpit[i]) if i < len(onpit) else False
