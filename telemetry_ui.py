@@ -260,6 +260,10 @@ class TelemetryWorker(QThread):
 # 2. L'INTERFACE GRAPHIQUE (UI)
 # ==============================================================================
 class MainWindow(QMainWindow):
+    def _default_iracing_telemetry_dir(self):
+        """Construit un chemin utilisateur universel vers Documents/iRacing/telemetry."""
+        return Path.home() / "Documents" / "iRacing" / "telemetry"
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("iRacing Télémétrie Pro - Multi-Inputs")
@@ -451,7 +455,7 @@ class MainWindow(QMainWindow):
         self.ax_bottom = self.ax_steer
         self.figure.set_facecolor('#ffffff')
         self.figure.subplots_adjust(
-            left=0.07, right=0.93, top=0.99, bottom=0.04, hspace=0.18)
+            left=0.085, right=0.93, top=0.99, bottom=0.04, hspace=0.18)
 
         self.canvas = FigureCanvas(self.figure)
 
@@ -504,35 +508,44 @@ class MainWindow(QMainWindow):
 
         # Graphique 1 : Vitesse
         self.ax_speed.set_ylim(0, 310)
+        self.ax_speed.set_yticks([0, 50, 100, 150, 200, 250, 300])
         self.line_speed, = self.ax_speed.plot(
             [], [], color=self.live_col, lw=1.4)
         _channel_label(self.ax_speed, "Vitesse (km/h)")
 
         # Graphique 2 : Accélérateur
         self.ax_throttle.set_ylim(-3, 103)
+        self.ax_throttle.set_yticks([0, 25, 50, 75, 100])
         self.line_throttle, = self.ax_throttle.plot(
             [], [], color=self.live_col, lw=1.4)
         _channel_label(self.ax_throttle, "Accélérateur (%)")
 
         # Graphique 3 : Frein
         self.ax_brake.set_ylim(-3, 103)
+        self.ax_brake.set_yticks([0, 25, 50, 75, 100])
         self.line_brake, = self.ax_brake.plot(
             [], [], color=self.live_col, lw=1.4)
         _channel_label(self.ax_brake, "Frein (%)")
 
         # Graphique 4 : Rapport
         self.ax_gear.set_ylim(-1.5, 8.5)
+        self.ax_gear.set_yticks([-1, 0, 1, 2, 3, 4, 5, 6, 7, 8])
+        self.ax_gear.set_yticklabels(
+            ["R", "N", "1", "2", "3", "4", "5", "6", "7", "8"])
         self.line_gear, = self.ax_gear.plot(
             [], [], color=self.live_col, lw=1.4, drawstyle='steps-mid')
         _channel_label(self.ax_gear, "Rapport")
 
         # Graphique 5 : RPM
         self.ax_rpm.set_ylim(0, 9000)
+        self.ax_rpm.set_yticks([0, 1000, 2000, 3000, 4000,
+                                5000, 6000, 7000, 8000, 9000])
         self.line_rpm, = self.ax_rpm.plot([], [], color=self.live_col, lw=1.4)
         _channel_label(self.ax_rpm, "RPM")
 
         # Graphique 6 : Angle volant
         self.ax_steer.set_ylim(-200, 200)
+        self.ax_steer.set_yticks([-200, -100, 0, 100, 200])
         self.line_steer, = self.ax_steer.plot(
             [], [], color=self.live_col, lw=1.4)
         _channel_label(self.ax_steer, "Volant (°)")
@@ -541,10 +554,13 @@ class MainWindow(QMainWindow):
         for ax in self.all_axes:
             ax.grid(True)
             ax.margins(x=0)
+        self._apply_axes_tick_visibility()
 
         # --- CURSEUR VERTICAL DÉPLAÇABLE (style Garage 61) ---
         self.cursor_lines = []
         self.cursor_texts = []
+        self.cursor_markers = {ax: {} for ax in self.all_axes}
+        self.cursor_extra_texts = {ax: {} for ax in self.all_axes}
         for ax in self.all_axes:
             cl = ax.axvline(0, color='#222', lw=0.9,
                             alpha=0.0, zorder=4, animated=True)
@@ -573,8 +589,7 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
         # Dossier de télémétrie iRacing (auto-import .ibt)
-        self.session_telemetry_dir = Path(
-            r"C:\Users\ericb\Documents\iRacing\telemetry")
+        self.session_telemetry_dir = self._default_iracing_telemetry_dir()
         self._last_imported_ibt = None
         # Stockage du timestamp du début de session (epoch) déterminé depuis le worker
         self.session_start_epoch = None
@@ -815,6 +830,9 @@ class MainWindow(QMainWindow):
         if not self._plot_dirty:
             return
 
+        # Matplotlib peut perdre l'état d'affichage des ticks lors de certains redraws.
+        self._apply_axes_tick_visibility()
+
         # Recréer fill_between seulement si les données ont changé de taille
         cur_len = len(self.time_data)
         if cur_len != self._fill_data_len:
@@ -847,6 +865,25 @@ class MainWindow(QMainWindow):
         if self._cursor_active and self._cursor_x is not None:
             self._blit_cursor()
 
+    def _apply_axes_tick_visibility(self):
+        """Force l'affichage des graduations X et Y sur chaque graphique."""
+        for ax in self.all_axes:
+            ax.yaxis.set_ticks_position('left')
+            ax.yaxis.set_label_position('left')
+            ax.tick_params(axis='y', which='both',
+                           left=True, right=False,
+                           labelleft=True, labelright=False,
+                           colors='#666666')
+            ax.tick_params(axis='x', which='both',
+                           bottom=True, top=False,
+                           labelbottom=True,
+                           colors='#666666')
+            ax.spines['left'].set_visible(True)
+            for lbl in ax.get_yticklabels():
+                lbl.set_visible(True)
+            for lbl in ax.get_xticklabels():
+                lbl.set_visible(True)
+
     def _decimate_xy_for_render(self, x, y):
         """Décime les séries pour le rendu afin de limiter la charge matplotlib."""
         if not x or not y:
@@ -876,6 +913,12 @@ class MainWindow(QMainWindow):
         self.canvas.restore_region(self._blit_bg)
         for ax, cl, txt in zip(self.all_axes, self.cursor_lines, self.cursor_texts):
             ax.draw_artist(cl)
+            for marker in self.cursor_markers.get(ax, {}).values():
+                if marker.get_visible():
+                    ax.draw_artist(marker)
+            for extra in self.cursor_extra_texts.get(ax, {}).values():
+                if extra.get_visible():
+                    ax.draw_artist(extra)
             if txt.get_visible():
                 ax.draw_artist(txt)
         self.canvas.blit(self.figure.bbox)
@@ -1025,6 +1068,7 @@ class MainWindow(QMainWindow):
             self._get_reference_series())
 
         self._update_sector_display(sector_rows)
+        self._apply_axes_tick_visibility()
         self._blit_bg = None  # invalider le fond pour le prochain redessin
         self._plot_dirty = True
 
@@ -1261,6 +1305,7 @@ class MainWindow(QMainWindow):
 
         # Toujours mettre à jour la ligne verticale immédiatement.
         self._update_cursor_lines_only()
+        self._update_cursor_markers_only()
 
         # Les bulles texte sont plus coûteuses : on les cadence en mode perf.
         now_ms = time.perf_counter() * 1000.0
@@ -1281,7 +1326,87 @@ class MainWindow(QMainWindow):
     def _update_cursor(self):
         """Positionne les lignes de curseur, les bulles et le point sur la carte."""
         self._update_cursor_lines_only()
+        self._update_cursor_markers_only()
         self._update_cursor_texts_only()
+
+    def _interp_line_y(self, line, x):
+        """Interpole la valeur Y d'une courbe matplotlib pour une abscisse x."""
+        try:
+            xd = np.asarray(line.get_xdata(), dtype=float)
+            yd = np.asarray(line.get_ydata(), dtype=float)
+        except Exception:
+            return None
+
+        n = min(len(xd), len(yd))
+        if n < 2:
+            return None
+        xd = xd[:n]
+        yd = yd[:n]
+
+        if x <= xd[0]:
+            return float(yd[0])
+        if x >= xd[-1]:
+            return float(yd[-1])
+
+        idx = int(np.searchsorted(xd, x, side='left'))
+        idx = max(1, min(idx, n - 1))
+        x0 = float(xd[idx - 1])
+        x1 = float(xd[idx])
+        y0 = float(yd[idx - 1])
+        y1 = float(yd[idx])
+        if x1 == x0:
+            return y1
+        a = (x - x0) / (x1 - x0)
+        return y0 + (y1 - y0) * a
+
+    def _update_cursor_markers_only(self):
+        """Met à jour les points colorés du curseur sur chaque courbe visible."""
+        x = self._cursor_x
+        if x is None:
+            return
+
+        cursor_line_set = set(self.cursor_lines)
+        for ax in self.all_axes:
+            marker_map = self.cursor_markers.setdefault(ax, {})
+            candidates = []
+            for ln in ax.lines:
+                if ln in cursor_line_set:
+                    continue
+                if not ln.get_visible():
+                    continue
+                if ln.get_alpha() == 0:
+                    continue
+                if ln.get_marker() not in (None, '', 'None'):
+                    continue
+                if len(ln.get_xdata()) < 2 or len(ln.get_ydata()) < 2:
+                    continue
+                candidates.append(ln)
+
+            current = set(candidates)
+            for ln in list(marker_map.keys()):
+                if ln not in current:
+                    try:
+                        marker_map[ln].remove()
+                    except Exception:
+                        pass
+                    marker_map.pop(ln, None)
+
+            for ln in candidates:
+                mk = marker_map.get(ln)
+                if mk is None:
+                    mk, = ax.plot([], [], linestyle='None', marker='o',
+                                  markersize=6.0, markeredgecolor='#ffffff',
+                                  markeredgewidth=0.9, color=ln.get_color(),
+                                  zorder=6, animated=True)
+                    marker_map[ln] = mk
+
+                y = self._interp_line_y(ln, x)
+                if y is None or np.isnan(y):
+                    mk.set_visible(False)
+                    continue
+                mk.set_color(ln.get_color())
+                mk.set_data([x], [y])
+                mk.set_visible(True)
 
     def _update_cursor_lines_only(self):
         """Met à jour uniquement la position des lignes du curseur."""
@@ -1293,49 +1418,83 @@ class MainWindow(QMainWindow):
             cl.set_alpha(0.55)
 
     def _update_cursor_texts_only(self):
-        """Met à jour uniquement les bulles texte du curseur."""
+        """Met à jour uniquement les bulles texte du curseur (toutes les courbes visibles)."""
         x = self._cursor_x
         if x is None:
             return
 
-        ref = self._get_reference_series()
         channels = ['speed', 'throttle', 'brake', 'gear', 'rpm', 'steer']
-        if ref is not None and len(ref['x']) > 1:
-            xp = ref['x']
-            # Interpolation unique: calcule l'intervalle [i-1, i] une seule fois.
-            idx = int(np.searchsorted(xp, x, side='left'))
-            idx = max(1, min(idx, len(xp) - 1))
-            x0 = float(xp[idx - 1])
-            x1 = float(xp[idx])
-            if x1 > x0:
-                a = (x - x0) / (x1 - x0)
-            else:
-                a = 0.0
-            a = min(1.0, max(0.0, a))
+        # Les anciennes bulles "single-line" sont conservées mais masquées.
+        for bubble in self.cursor_texts:
+            bubble.set_visible(False)
 
-            for ch_idx, ch in enumerate(channels):
-                arr = ref[ch]
-                v = float(arr[idx - 1] + (arr[idx] - arr[idx - 1]) * a)
+        cursor_line_set = set(self.cursor_lines)
+        marker_set = set()
+        for ax_map in self.cursor_markers.values():
+            marker_set.update(ax_map.values())
+
+        for ch_idx, ch in enumerate(channels):
+            ax = self.all_axes[ch_idx]
+            extra_map = self.cursor_extra_texts.setdefault(ax, {})
+
+            candidates = []
+            for ln in ax.lines:
+                if ln in cursor_line_set or ln in marker_set:
+                    continue
+                if not ln.get_visible():
+                    continue
+                if len(ln.get_xdata()) < 2 or len(ln.get_ydata()) < 2:
+                    continue
+                candidates.append(ln)
+
+            candidates = candidates[:7]  # garde une pile de labels lisible
+            current = set(candidates)
+            for ln in list(extra_map.keys()):
+                if ln not in current:
+                    try:
+                        extra_map[ln].remove()
+                    except Exception:
+                        pass
+                    extra_map.pop(ln, None)
+
+            for slot, ln in enumerate(candidates):
+                y = self._interp_line_y(ln, x)
+                if y is None or np.isnan(y):
+                    if ln in extra_map:
+                        extra_map[ln].set_visible(False)
+                    continue
+
                 if ch == 'speed':
-                    txt = f"{v:.0f} km/h"
+                    value_txt = f"{y:.0f} km/h"
                 elif ch in ('throttle', 'brake'):
-                    txt = f"{v:.0f} %"
+                    value_txt = f"{y:.0f} %"
                 elif ch == 'gear':
-                    g = int(round(v))
-                    txt = "N" if g == 0 else ("R" if g < 0 else str(g))
+                    g = int(round(y))
+                    value_txt = "N" if g == 0 else ("R" if g < 0 else str(g))
                 elif ch == 'rpm':
-                    txt = f"{v:.0f} rpm"
+                    value_txt = f"{y:.0f} rpm"
                 else:
-                    txt = f"{v:.0f}°"
-                bubble = self.cursor_texts[ch_idx]
-                bubble.set_text(txt)
-                bubble.set_position((x, 0.92))
-                bubble.set_visible(True)
+                    value_txt = f"{y:.0f}°"
 
-            # Mini‑carte supprimée — pas de point de position.
-        else:
-            for bubble in self.cursor_texts:
-                bubble.set_visible(False)
+                raw_label = (ln.get_label() or "").strip()
+                prefix = "" if raw_label.startswith('_') else f"{raw_label}: "
+                full_txt = f"{prefix}{value_txt}"
+
+                bubble = extra_map.get(ln)
+                if bubble is None:
+                    bubble = ax.text(
+                        0, 0.92, "", transform=ax.get_xaxis_transform(),
+                        ha='center', va='top', fontsize=8.5, fontweight='bold',
+                        color='#ffffff', zorder=6, animated=True,
+                        bbox=dict(boxstyle='round,pad=0.23', fc=ln.get_color(),
+                                  ec='none', alpha=0.92))
+                    extra_map[ln] = bubble
+
+                bubble.set_text(full_txt)
+                bubble.set_position((x, 0.92 - slot * 0.12))
+                bubble.set_bbox(dict(boxstyle='round,pad=0.23', fc=ln.get_color(),
+                                     ec='none', alpha=0.92))
+                bubble.set_visible(True)
 
     def _on_sector_click(self, s):
         """Zoom sur le secteur cliqué (ou retour à la vue complète)."""
@@ -1379,14 +1538,18 @@ class MainWindow(QMainWindow):
             self.line_rpm.set_data(x_data, self.rpm_data)
             self.line_steer.set_data(x_data, self.steer_data)
             self.ax_bottom.set_xlim(0, max(10, x_data[-1] + 1))
+        self._apply_axes_tick_visibility()
         self.redraw_saved_laps()
 
     # Export removed — use import from iRacing telemetry folder instead
 
     def import_laps_from_excel(self):
         # Support uniquement .ibt (manuel) — ouvrir un fichier .ibt et parser via irsdk.IBT
+        start_dir = self.session_telemetry_dir
+        if not start_dir.exists():
+            start_dir = Path.home()
         filepath, _ = QFileDialog.getOpenFileName(
-            self, "Importer des tours (.ibt)", "", "iRacing Telemetry (*.ibt)")
+            self, "Importer des tours (.ibt)", str(start_dir), "iRacing Telemetry (*.ibt)")
         if not filepath:
             return
 
