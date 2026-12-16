@@ -3,7 +3,6 @@ import re
 import struct
 import time
 import math
-import bisect
 import irsdk
 import numpy as np
 import pandas as pd
@@ -13,14 +12,12 @@ import threading
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QWidget,
                              QLabel, QHBoxLayout, QListWidget, QListWidgetItem,
                              QPushButton, QFileDialog, QRadioButton, QScrollArea, QFrame,
-                             QSplitter)
+                             QSplitter, QCheckBox)
 from PyQt6.QtCore import QThread, pyqtSignal, Qt, QTimer
 import matplotlib.pyplot as plt
-from matplotlib.backends.backend_qtagg import (
-    FigureCanvasQTAgg as FigureCanvas,
-    NavigationToolbar2QT as NavToolbar)
 from f1_source import F1TelemetryWorker, STEER_LOCK_DEG
 from track_map_widget import TrackMapWidget
+from chart_panel import ChartPanel, DetachedChartWindow, interp_line_y
 
 
 def _ibt_user_name(ibt_path):
@@ -378,11 +375,15 @@ class MainWindow(QMainWindow):
         self.current_track = "Circuit"
         self.current_car = "Voiture"
         self._plot_dirty = False
-        self._fill_throttle = None
-        self._fill_brake = None
-        self._blit_bg = None        # fond capturé pour le blitting du curseur
+        self._fills = {}            # remplissages sous les courbes live (clé : 'throttle'/'brake')
         self._saved_bounds = {}     # bornes (min, max) des tours sauvegardés affichés
         self._fill_data_len = 0    # longueur des données lors du dernier fill_between
+        self._syncing_xlim = False  # évite la récursion de la synchro de l'axe X
+        self.show_throttle = True
+        self.show_brake = True
+        self._panels = []           # ChartPanel dans l'ordre d'affichage
+        self._panel_by_key = {}
+        self._detached_windows = {}  # clé -> DetachedChartWindow
         # Fond complet recalculé au plus toutes les 0.5 s pendant le live (ticks/axes)
         self._full_redraw_interval_s = 0.5
         self._last_full_draw_s = 0.0
@@ -535,32 +536,63 @@ class MainWindow(QMainWindow):
             'axes.spines.right': False,
         })
 
-        self.figure, axes = plt.subplots(
-            6, 1, sharex=True,
-            gridspec_kw={'height_ratios': [2.4, 1.3, 1.3, 1.0, 1.4, 1.4]})
-        (self.ax_speed, self.ax_throttle, self.ax_brake,
-         self.ax_gear, self.ax_rpm, self.ax_steer) = axes
-        self.all_axes = list(axes)
-        self.ax_bottom = self.ax_steer
-        self.figure.set_facecolor('#ffffff')
-        self.figure.subplots_adjust(
-            left=0.085, right=0.93, top=0.99, bottom=0.04, hspace=0.18)
+        # Un graphique par panneau : figure indépendante, détachable dans sa propre fenêtre
+        self._chart_order = ['speed', 'accel_brake', 'gear', 'rpm', 'steer']
+        self._chart_titles = {
+            'speed': "Vitesse",
+            'accel_brake': "Accélérateur / Frein",
+            'gear': "Rapport",
+            'rpm': "RPM",
+            'steer': "Volant",
+        }
+        self._chart_stretch = {'speed': 24, 'accel_brake': 26, 'gear': 10,
+                               'rpm': 14, 'steer': 14}
+        # Accélérateur en vert et frein en rouge pour distinguer les deux courbes superposées
+        self.live_col = '#e8112d'
+        self.throttle_col = '#2e7d32'
+        self.brake_col = self.live_col
 
-        self.canvas = FigureCanvas(self.figure)
-
-        # Barre d'outils matplotlib : zoom, pan, reset, sauvegarde
-        self.nav_toolbar = NavToolbar(self.canvas, self)
-        self.nav_toolbar.setStyleSheet(
-            "background:#f0f0f0; color:#333; border: none;")
-        layout.addWidget(self.nav_toolbar)
-
-        # Conteneur scrollable verticalement
         canvas_container = QWidget()
         canvas_container.setStyleSheet("background-color: #ffffff;")
-        canvas_layout = QVBoxLayout(canvas_container)
-        canvas_layout.setContentsMargins(0, 0, 0, 0)
-        canvas_layout.addWidget(self.canvas)
+        self._charts_layout = QVBoxLayout(canvas_container)
+        self._charts_layout.setContentsMargins(0, 0, 0, 0)
+        self._charts_layout.setSpacing(4)
+        for key in self._chart_order:
+            panel = ChartPanel(key, self._chart_titles[key],
+                               show_xlabel=(key == 'steer'))
+            panel.detach_toggled.connect(self._toggle_chart_detached)
+            panel.canvas.mpl_connect('motion_notify_event', self._on_mouse_move)
+            panel.canvas.mpl_connect('axes_leave_event', self._on_mouse_leave)
+            panel.canvas.mpl_connect(
+                'resize_event', lambda e: self._on_canvas_resize())
+            self._panel_by_key[key] = panel
+            self._panels.append(panel)
+            self._charts_layout.addWidget(panel, self._chart_stretch[key])
 
+        self.ax_speed = self._panel_by_key['speed'].axes
+        self.ax_ab = self._panel_by_key['accel_brake'].axes
+        self.ax_gear = self._panel_by_key['gear'].axes
+        self.ax_rpm = self._panel_by_key['rpm'].axes
+        self.ax_steer = self._panel_by_key['steer'].axes
+        self.all_axes = [self.ax_speed, self.ax_ab, self.ax_gear,
+                         self.ax_rpm, self.ax_steer]
+        self.ax_bottom = self.ax_steer
+
+        self.chk_throttle = QCheckBox("Accélérateur")
+        self.chk_throttle.setChecked(True)
+        self.chk_throttle.setStyleSheet(
+            f"color:{self.throttle_col}; font-weight:bold;")
+        self.chk_throttle.toggled.connect(self._on_pedal_toggled)
+        self.chk_brake = QCheckBox("Frein")
+        self.chk_brake.setChecked(True)
+        self.chk_brake.setStyleSheet(
+            f"color:{self.brake_col}; font-weight:bold;")
+        self.chk_brake.toggled.connect(self._on_pedal_toggled)
+        ab_panel = self._panel_by_key['accel_brake']
+        ab_panel.add_control(self.chk_throttle)
+        ab_panel.add_control(self.chk_brake)
+
+        # Conteneur scrollable verticalement
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setWidget(canvas_container)
@@ -587,9 +619,7 @@ class MainWindow(QMainWindow):
             sector_bar.addWidget(seg)
         layout.addLayout(sector_bar)
 
-        # Couleur principale du tour Live
-        self.live_col = '#e8112d'
-
+        # Couleurs définies avec les panneaux ci-dessus
         def _channel_label(ax, text):
             ax.text(1.012, 0.5, text, transform=ax.transAxes, rotation=270,
                     va='center', ha='left', fontsize=10, fontweight='bold',
@@ -601,19 +631,17 @@ class MainWindow(QMainWindow):
             [], [], color=self.live_col, lw=1.4, animated=True)
         _channel_label(self.ax_speed, "Vitesse (km/h)")
 
-        # Graphique 2 : Accélérateur
-        self.ax_throttle.set_ylim(-3, 103)
-        self.line_throttle, = self.ax_throttle.plot(
-            [], [], color=self.live_col, lw=1.4, animated=True)
-        _channel_label(self.ax_throttle, "Accélérateur (%)")
+        # Graphique 2 : Accélérateur et frein superposés (cases à cocher)
+        self.ax_ab.set_ylim(-3, 103)
+        self.line_throttle, = self.ax_ab.plot(
+            [], [], color=self.throttle_col, lw=1.4, animated=True,
+            label="Accélérateur")
+        self.line_brake, = self.ax_ab.plot(
+            [], [], color=self.brake_col, lw=1.4, animated=True,
+            label="Frein")
+        _channel_label(self.ax_ab, "Accél. / Frein (%)")
 
-        # Graphique 3 : Frein
-        self.ax_brake.set_ylim(-3, 103)
-        self.line_brake, = self.ax_brake.plot(
-            [], [], color=self.live_col, lw=1.4, animated=True)
-        _channel_label(self.ax_brake, "Frein (%)")
-
-        # Graphique 4 : Rapport
+        # Graphique 3 : Rapport
         self.ax_gear.set_ylim(-1.5, 8.5)
         self.ax_gear.set_yticks([-1, 0, 1, 2, 3, 4, 5, 6, 7, 8])
         self.ax_gear.set_yticklabels(
@@ -622,13 +650,13 @@ class MainWindow(QMainWindow):
             [], [], color=self.live_col, lw=1.4, drawstyle='steps-mid', animated=True)
         _channel_label(self.ax_gear, "Rapport")
 
-        # Graphique 5 : RPM
+        # Graphique 4 : RPM
         self.ax_rpm.set_ylim(0, 9000)
         self.line_rpm, = self.ax_rpm.plot(
             [], [], color=self.live_col, lw=1.4, animated=True)
         _channel_label(self.ax_rpm, "RPM")
 
-        # Graphique 6 : Angle volant
+        # Graphique 5 : Angle volant
         self.ax_steer.set_ylim(-200, 200)
         self.line_steer, = self.ax_steer.plot(
             [], [], color=self.live_col, lw=1.4, animated=True)
@@ -637,21 +665,26 @@ class MainWindow(QMainWindow):
         self._live_lines = [self.line_speed, self.line_throttle, self.line_brake,
                             self.line_gear, self.line_rpm, self.line_steer]
 
+        self._update_ab_legend()
         self.ax_bottom.set_xlabel("Temps (s)")
         for ax in self.all_axes:
             ax.grid(True)
             ax.margins(x=0)
         self._apply_axes_tick_visibility()
 
+        # Synchronisation de l'axe X entre tous les graphiques (zoom/pan partagés)
+        for ax in self.all_axes:
+            ax.callbacks.connect('xlim_changed', self._on_axes_xlim_changed)
+
         # --- CURSEUR VERTICAL DÉPLAÇABLE (style Garage 61) ---
-        self.cursor_lines = []
-        self.cursor_texts = []
+        self.cursor_lines = {}
+        self.cursor_texts = {}
         self.cursor_markers = {ax: {} for ax in self.all_axes}
         self.cursor_extra_texts = {ax: {} for ax in self.all_axes}
         for ax in self.all_axes:
             cl = ax.axvline(0, color='#222', lw=0.9,
                             alpha=0.0, zorder=4, animated=True)
-            self.cursor_lines.append(cl)
+            self.cursor_lines[ax] = cl
             txt = ax.text(
                 0, 0.92, "", transform=ax.get_xaxis_transform(),
                 ha='center', va='top', fontsize=9, fontweight='bold',
@@ -659,11 +692,7 @@ class MainWindow(QMainWindow):
                 bbox=dict(boxstyle='round,pad=0.25', fc=self.live_col,
                           ec='none', alpha=0.92))
             txt.set_visible(False)
-            self.cursor_texts.append(txt)
-        self.canvas.mpl_connect('motion_notify_event', self._on_mouse_move)
-        self.canvas.mpl_connect('axes_leave_event', self._on_mouse_leave)
-        self.canvas.mpl_connect(
-            'resize_event', lambda e: self._on_canvas_resize())
+            self.cursor_texts[ax] = txt
 
         # Timer de rendu découplé : matplotlib ne redessine qu'à ~15 fps
         self._plot_timer = QTimer(self)
@@ -939,10 +968,10 @@ class MainWindow(QMainWindow):
             self.line_speed.set_visible(True)
             self.line_speed.set_data(x_plot, speed_plot)
 
-            self.line_throttle.set_visible(True)
+            self.line_throttle.set_visible(self.show_throttle)
             self.line_throttle.set_data(x_plot, throttle_plot)
 
-            self.line_brake.set_visible(True)
+            self.line_brake.set_visible(self.show_brake)
             self.line_brake.set_data(x_plot, brake_plot)
 
             self.line_gear.set_visible(True)
@@ -967,7 +996,7 @@ class MainWindow(QMainWindow):
         if not self.saved_view_active and self.time_data:
             live_x = self.get_x_data()
             if self._zoomed_sector is None:
-                self.ax_bottom.set_xlim(0, max(10, live_x[-1] + 1))
+                self._set_shared_xlim(0, max(10, live_x[-1] + 1), invalidate=False)
             self._sector_bounds_x = self._compute_sector_bounds_live()
 
         self._plot_dirty = True
@@ -984,19 +1013,56 @@ class MainWindow(QMainWindow):
             for key, values in live.items():
                 bounds[key] = _merge_bounds(bounds.get(key), values)
 
-        axes = {'speed': self.ax_speed, 'throttle': self.ax_throttle,
-                'brake': self.ax_brake, 'gear': self.ax_gear,
-                'rpm': self.ax_rpm, 'steer': self.ax_steer}
-        for key, ax in axes.items():
-            if bounds.get(key) is None:
+        # Le graphique accélérateur/frein couvre les pédales visibles uniquement
+        pedal_keys = [k for k, shown in (('throttle', self.show_throttle),
+                                         ('brake', self.show_brake)) if shown]
+        pedal_bounds = [bounds[k] for k in pedal_keys if bounds.get(k) is not None]
+        ab_bounds = None
+        if pedal_bounds:
+            ab_bounds = (min(b[0] for b in pedal_bounds),
+                         max(b[1] for b in pedal_bounds))
+
+        specs = [('speed', self.ax_speed, bounds.get('speed')),
+                 ('throttle', self.ax_ab, ab_bounds),
+                 ('gear', self.ax_gear, bounds.get('gear')),
+                 ('rpm', self.ax_rpm, bounds.get('rpm')),
+                 ('steer', self.ax_steer, bounds.get('steer'))]
+        for key, ax, b in specs:
+            if b is None:
                 continue
-            new_lo, new_hi = _padded_ylim(bounds[key], key)
+            new_lo, new_hi = _padded_ylim(b, key)
             old_lo, old_hi = ax.get_ylim()
             if (abs(new_lo - old_lo) > 1e-6 * max(1.0, abs(old_lo))
                     or abs(new_hi - old_hi) > 1e-6 * max(1.0, abs(old_hi))):
                 ax.set_ylim(new_lo, new_hi)
                 # Le fond blitté contient les anciennes graduations : le recapturer
-                self._blit_bg = None
+                self._invalidate_backgrounds()
+
+    def _invalidate_backgrounds(self):
+        """Force la recapture du fond de chaque graphique au prochain redessin complet."""
+        for panel in self._panels:
+            panel.blit_bg = None
+        self._plot_dirty = True
+
+    def _rebuild_fills(self):
+        """Recrée les remplissages sous les courbes live (accélérateur/frein)."""
+        for coll in self._fills.values():
+            try:
+                coll.remove()
+            except Exception:
+                pass
+        self._fills = {}
+        if not self.time_data or not self.line_speed.get_visible():
+            return
+        x_data = self.get_x_data()
+        if self.show_throttle:
+            self._fills['throttle'] = self.ax_ab.fill_between(
+                x_data, 0, self.throttle_data,
+                alpha=0.15, color=self.throttle_col, linewidth=0, animated=True)
+        if self.show_brake:
+            self._fills['brake'] = self.ax_ab.fill_between(
+                x_data, 0, self.brake_data,
+                alpha=0.15, color=self.brake_col, linewidth=0, animated=True)
 
     def _flush_plot(self):
         """Appelé par le QTimer : redessine le canvas seulement si nécessaire."""
@@ -1006,37 +1072,23 @@ class MainWindow(QMainWindow):
         self._refresh_track_map()
         self._apply_data_ylims()
 
-        # Recréer fill_between seulement si les données ont changé de taille
+        # Recréer les remplissages seulement si les données ont changé de taille
         cur_len = len(self.time_data)
         if cur_len != self._fill_data_len:
-            for attr in ('_fill_throttle', '_fill_brake'):
-                coll = getattr(self, attr, None)
-                if coll is not None:
-                    try:
-                        coll.remove()
-                    except Exception:
-                        pass
-                    setattr(self, attr, None)
-
-            if self.time_data and self.line_speed.get_visible():
-                x_data = self.get_x_data()
-                self._fill_throttle = self.ax_throttle.fill_between(
-                    x_data, 0, self.throttle_data,
-                    alpha=0.15, color=self.live_col, linewidth=0, animated=True)
-                self._fill_brake = self.ax_brake.fill_between(
-                    x_data, 0, self.brake_data,
-                    alpha=0.15, color=self.live_col, linewidth=0, animated=True)
+            self._rebuild_fills()
             self._fill_data_len = cur_len
 
         # Fond complet seulement si la structure a changé ou après l'intervalle
         # de rafraîchissement ; sinon la trame est redessinée par blit.
         now = time.perf_counter()
-        if self._blit_bg is None or now - self._last_full_draw_s >= self._full_redraw_interval_s:
+        if (any(p.blit_bg is None for p in self._panels)
+                or now - self._last_full_draw_s >= self._full_redraw_interval_s):
             # Matplotlib peut perdre l'état d'affichage des ticks lors de certains redraws.
             self._apply_axes_tick_visibility()
             # Les artistes animated=True (courbes live, remplissages) sont exclus du fond
-            self.canvas.draw()
-            self._blit_bg = self.canvas.copy_from_bbox(self.figure.bbox)
+            for panel in self._panels:
+                panel.canvas.draw()
+                panel.blit_bg = panel.canvas.copy_from_bbox(panel.figure.bbox)
             self._last_full_draw_s = now
         self._plot_dirty = False
 
@@ -1084,35 +1136,113 @@ class MainWindow(QMainWindow):
         return [x[i] for i in idx], [y[i] for i in idx]
 
     def _blit_frame(self):
-        """Redessine la trame sur le fond mis en cache : courbes live, légendes et curseur."""
-        if self._blit_bg is None:
-            return
-        self.canvas.restore_region(self._blit_bg)
-        for ln in self._live_lines:
-            if ln.get_visible():
-                ln.axes.draw_artist(ln)
-        for coll in (self._fill_throttle, self._fill_brake):
-            if coll is not None and coll.get_visible():
-                coll.axes.draw_artist(coll)
-        for ax, cl, txt in zip(self.all_axes, self.cursor_lines, self.cursor_texts):
+        """Redessine la trame sur le fond mis en cache de chaque graphique."""
+        fills = [c for c in self._fills.values() if c.get_visible()]
+        for panel in self._panels:
+            if panel.blit_bg is None:
+                continue
+            ax = panel.axes
+            canvas = panel.canvas
+            canvas.restore_region(panel.blit_bg)
+            for ln in self._live_lines:
+                if ln.axes is ax and ln.get_visible():
+                    ax.draw_artist(ln)
+            for coll in fills:
+                if coll.axes is ax:
+                    ax.draw_artist(coll)
             legend = ax.get_legend()
-            if legend is not None and legend.get_visible():
+            if legend is not None and legend.get_visible() and legend.get_animated():
                 ax.draw_artist(legend)
-            ax.draw_artist(cl)
+            ax.draw_artist(self.cursor_lines[ax])
             for marker in self.cursor_markers.get(ax, {}).values():
                 if marker.get_visible():
                     ax.draw_artist(marker)
             for extra in self.cursor_extra_texts.get(ax, {}).values():
                 if extra.get_visible():
                     ax.draw_artist(extra)
-            if txt.get_visible():
-                ax.draw_artist(txt)
-        self.canvas.blit(self.figure.bbox)
+            bubble = self.cursor_texts[ax]
+            if bubble.get_visible():
+                ax.draw_artist(bubble)
+            canvas.blit(panel.figure.bbox)
 
     def _on_canvas_resize(self):
-        """Invalide le fond blit lors d'un redimensionnement de la fenêtre."""
-        self._blit_bg = None
-        self._plot_dirty = True
+        """Invalide les fonds blit lors d'un redimensionnement de la fenêtre."""
+        self._invalidate_backgrounds()
+
+    def _on_pedal_toggled(self, _checked):
+        self.show_throttle = self.chk_throttle.isChecked()
+        self.show_brake = self.chk_brake.isChecked()
+        self._apply_pedal_visibility()
+
+    def _apply_pedal_visibility(self):
+        """Affiche/masque accélérateur et frein sur le graphique fusionné (live et tours sauvegardés)."""
+        self.line_throttle.set_visible(self.show_throttle)
+        self.line_brake.set_visible(self.show_brake)
+        for lines in self.saved_lap_lines.values():
+            lines[1].set_visible(self.show_throttle)
+            lines[2].set_visible(self.show_brake)
+        self._update_ab_legend()
+        self._fill_data_len = -1  # force la reconstruction des remplissages
+        self._apply_data_ylims()
+        self._invalidate_backgrounds()
+
+    def _update_ab_legend(self):
+        handles = [ln for ln, shown in ((self.line_throttle, self.show_throttle),
+                                        (self.line_brake, self.show_brake)) if shown]
+        if not handles:
+            legend = self.ax_ab.get_legend()
+            if legend is not None:
+                legend.remove()
+            return
+        legend = self.ax_ab.legend(handles=handles, loc='upper right',
+                                   fontsize=8, frameon=False)
+        legend.set_animated(True)
+
+    def _on_axes_xlim_changed(self, ax):
+        """Propage le zoom/pan de l'axe X à tous les graphiques."""
+        if self._syncing_xlim:
+            return
+        lo, hi = ax.get_xlim()
+        self._set_shared_xlim(lo, hi)
+
+    def _set_shared_xlim(self, lo, hi, invalidate=True):
+        self._syncing_xlim = True
+        try:
+            for ax in self.all_axes:
+                ax.set_xlim(lo, hi)
+        finally:
+            self._syncing_xlim = False
+        if invalidate:
+            self._invalidate_backgrounds()
+
+    def _toggle_chart_detached(self, key):
+        """Détache un graphique dans sa propre fenêtre, ou le réintègre s'il l'est déjà."""
+        if key in self._detached_windows:
+            self._detached_windows[key].close()
+            return
+        panel = self._panel_by_key[key]
+        self._charts_layout.removeWidget(panel)
+        window = DetachedChartWindow(panel)
+        window.closed.connect(self._reattach_chart)
+        self._detached_windows[key] = window
+        panel.set_detached(True)
+
+    def _reattach_chart(self, key):
+        window = self._detached_windows.pop(key, None)
+        panel = self._panel_by_key[key]
+        # Position d'insertion : nombre de graphiques attachés qui précèdent celui-ci
+        idx = 0
+        for k in self._chart_order:
+            if k == key:
+                break
+            if k not in self._detached_windows:
+                idx += 1
+        self._charts_layout.insertWidget(idx, panel, self._chart_stretch[key])
+        panel.show()
+        panel.set_detached(False)
+        self._invalidate_backgrounds()
+        if window is not None:
+            window.deleteLater()
 
     def add_lap_to_list_widget(self, lap_num, total_time, origin="Session", labels=None, display_num=None, user_name=""):
         for i in range(self.lap_list.count()):
@@ -1229,10 +1359,12 @@ class MainWindow(QMainWindow):
 
                 ln_sp, = self.ax_speed.plot(
                     xs, ys_speed, lw=1.4, alpha=0.9, color=color, label=label_name)
-                ln_th, = self.ax_throttle.plot(
-                    xs, ys_throt, lw=1.3, alpha=0.9, color=color)
-                ln_bk, = self.ax_brake.plot(
-                    xs, ys_brake, lw=1.3, alpha=0.9, color=color)
+                ln_th, = self.ax_ab.plot(
+                    xs, ys_throt, lw=1.3, alpha=0.9, color=color,
+                    label=f"{label_name} accél.")
+                ln_bk, = self.ax_ab.plot(
+                    xs, ys_brake, lw=1.3, alpha=0.9, color=color,
+                    linestyle='--', label=f"{label_name} frein")
                 ln_gr, = self.ax_gear.plot(
                     xs, ys_gear, lw=1.3, alpha=0.9, color=color, drawstyle='steps-mid')
                 ln_rp, = self.ax_rpm.plot(
@@ -1278,8 +1410,8 @@ class MainWindow(QMainWindow):
 
         self._update_sector_display(sector_rows)
         self._apply_axes_tick_visibility()
-        self._blit_bg = None  # invalider le fond pour le prochain redessin
-        self._plot_dirty = True
+        self._apply_pedal_visibility()
+        self._invalidate_backgrounds()
 
     def _process_imported_sessions(self, sessions, sessions_last_pit, sessions_had_off_track=None, sessions_first_in_pit=None, origin="Import", display_nums=None, user_name="", user_names=None):
         """Importe tous les tours et leur attribue des étiquettes.
@@ -1529,7 +1661,7 @@ class MainWindow(QMainWindow):
             self._last_tooltip_update_ms = now_ms
 
         # Le curseur doit rester fluide même si un redraw complet est en attente.
-        if self._blit_bg is not None:
+        if all(p.blit_bg is not None for p in self._panels):
             self._blit_frame()
         else:
             self._plot_dirty = True
@@ -1544,42 +1676,13 @@ class MainWindow(QMainWindow):
         self._update_cursor_markers_only()
         self._update_cursor_texts_only()
 
-    def _interp_line_y(self, line, x):
-        """Interpole la valeur Y d'une courbe matplotlib pour une abscisse x."""
-        # Recherche dichotomique directe sur les séquences : évite de convertir
-        # toute la série en tableau à chaque mouvement de souris.
-        try:
-            xd = line.get_xdata()
-            yd = line.get_ydata()
-            n = min(len(xd), len(yd))
-        except Exception:
-            return None
-        if n < 2:
-            return None
-
-        if x <= xd[0]:
-            return float(yd[0])
-        if x >= xd[n - 1]:
-            return float(yd[n - 1])
-
-        idx = bisect.bisect_left(xd, x, 0, n)
-        idx = max(1, min(idx, n - 1))
-        x0 = float(xd[idx - 1])
-        x1 = float(xd[idx])
-        y0 = float(yd[idx - 1])
-        y1 = float(yd[idx])
-        if x1 == x0:
-            return y1
-        a = (x - x0) / (x1 - x0)
-        return y0 + (y1 - y0) * a
-
     def _update_cursor_markers_only(self):
         """Met à jour les points colorés du curseur sur chaque courbe visible."""
         x = self._cursor_x
         if x is None:
             return
 
-        cursor_line_set = set(self.cursor_lines)
+        cursor_line_set = set(self.cursor_lines.values())
         for ax in self.all_axes:
             marker_map = self.cursor_markers.setdefault(ax, {})
             candidates = []
@@ -1614,7 +1717,7 @@ class MainWindow(QMainWindow):
                                   zorder=6, animated=True)
                     marker_map[ln] = mk
 
-                y = self._interp_line_y(ln, x)
+                y = interp_line_y(ln, x)
                 if y is None or np.isnan(y):
                     mk.set_visible(False)
                     continue
@@ -1627,7 +1730,7 @@ class MainWindow(QMainWindow):
         x = self._cursor_x
         if x is None:
             return
-        for cl in self.cursor_lines:
+        for cl in self.cursor_lines.values():
             cl.set_xdata([x, x])
             cl.set_alpha(0.55)
 
@@ -1637,12 +1740,12 @@ class MainWindow(QMainWindow):
         if x is None:
             return
 
-        channels = ['speed', 'throttle', 'brake', 'gear', 'rpm', 'steer']
+        channels = ['speed', 'accel_brake', 'gear', 'rpm', 'steer']
         # Les anciennes bulles "single-line" sont conservées mais masquées.
-        for bubble in self.cursor_texts:
+        for bubble in self.cursor_texts.values():
             bubble.set_visible(False)
 
-        cursor_line_set = set(self.cursor_lines)
+        cursor_line_set = set(self.cursor_lines.values())
         marker_set = set()
         for ax_map in self.cursor_markers.values():
             marker_set.update(ax_map.values())
@@ -1672,7 +1775,7 @@ class MainWindow(QMainWindow):
                     extra_map.pop(ln, None)
 
             for slot, ln in enumerate(candidates):
-                y = self._interp_line_y(ln, x)
+                y = interp_line_y(ln, x)
                 if y is None or np.isnan(y):
                     if ln in extra_map:
                         extra_map[ln].set_visible(False)
@@ -1680,7 +1783,7 @@ class MainWindow(QMainWindow):
 
                 if ch == 'speed':
                     value_txt = f"{y:.0f} km/h"
-                elif ch in ('throttle', 'brake'):
+                elif ch == 'accel_brake':
                     value_txt = f"{y:.0f} %"
                 elif ch == 'gear':
                     g = int(round(y))
@@ -1726,8 +1829,7 @@ class MainWindow(QMainWindow):
             x0, x1 = bounds[s]
             pad = max((x1 - x0) * 0.02, 0.01)
             self.ax_bottom.set_xlim(x0 - pad, x1 + pad)
-        self._blit_bg = None  # invalider le fond
-        self._plot_dirty = True
+        self._invalidate_backgrounds()
 
     def get_x_data(self):
         """Retourne les données X actives (temps ou distance) pour le tour en cours."""
@@ -1995,6 +2097,9 @@ class MainWindow(QMainWindow):
         return pd.read_csv(filepath, encoding='utf-8-sig')
 
     def closeEvent(self, event):
+        # Fermer les fenêtres détachées réintègre leurs graphiques avant la fermeture
+        for window in list(self._detached_windows.values()):
+            window.close()
         self.worker.stop()
         self.f1_worker.stop()
         event.accept()
