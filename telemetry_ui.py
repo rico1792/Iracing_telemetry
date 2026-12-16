@@ -1,4 +1,6 @@
 import sys
+import re
+import struct
 import time
 import math
 import bisect
@@ -10,7 +12,8 @@ import threading
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QWidget,
                              QLabel, QHBoxLayout, QListWidget, QListWidgetItem,
-                             QPushButton, QFileDialog, QRadioButton, QScrollArea, QFrame)
+                             QPushButton, QFileDialog, QRadioButton, QScrollArea, QFrame,
+                             QSplitter)
 from PyQt6.QtCore import QThread, pyqtSignal, Qt, QTimer
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qtagg import (
@@ -18,6 +21,73 @@ from matplotlib.backends.backend_qtagg import (
     NavigationToolbar2QT as NavToolbar)
 from f1_source import F1TelemetryWorker, STEER_LOCK_DEG
 from track_map_widget import TrackMapWidget
+
+
+def _ibt_user_name(ibt_path):
+    """Retourne le UserName du pilote qui conduisait (DriverCarIdx) dans l'en-tête YAML d'un .ibt."""
+    try:
+        with open(ibt_path, 'rb') as f:
+            # En-tête iRacing : sessionInfoLen à l'octet 16, sessionInfoOffset à l'octet 20
+            _, _, _, _, info_len, info_off = struct.unpack('<6i', f.read(24))
+            f.seek(info_off)
+            yaml_src = f.read(info_len).rstrip(b'\x00').decode('utf-8', errors='replace')
+    except Exception:
+        return ""
+    idx_match = re.search(r'DriverCarIdx:\s*(\d+)', yaml_src)
+    if not idx_match:
+        return ""
+    my_idx = int(idx_match.group(1))
+    for chunk in re.split(r'\n\s*-\s*CarIdx:', yaml_src)[1:]:
+        idx = re.match(r'\s*(\d+)', chunk)
+        if idx and int(idx.group(1)) == my_idx:
+            name = re.search(r'^\s*UserName:\s*(.+?)\s*$', chunk, re.M)
+            return name.group(1).strip("'\"") if name else ""
+    return ""
+
+
+def _format_lap_time(seconds):
+    """Formate un temps en secondes au format mm:ss.00."""
+    minutes, centis = divmod(round(seconds * 100), 6000)
+    secs, centis = divmod(centis, 100)
+    return f"{minutes:02d}:{secs:02d}.{centis:02d}"
+
+
+# Étendue minimale et marge minimale (en unités du canal) par graphique
+CHANNEL_YLIM = {
+    'speed': (20.0, 2.0),
+    'throttle': (10.0, 2.0),
+    'brake': (10.0, 2.0),
+    'gear': (1.0, 0.5),
+    'rpm': (1000.0, 200.0),
+    'steer': (40.0, 5.0),
+}
+
+
+def _data_bounds(values):
+    """Retourne (min, max) des valeurs finies, ou None s'il n'y en a pas."""
+    arr = np.asarray(values, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return None
+    return float(arr.min()), float(arr.max())
+
+
+def _merge_bounds(bounds, values):
+    """Fusionne les bornes existantes avec celles de `values`."""
+    new = _data_bounds(values)
+    if new is None:
+        return bounds
+    if bounds is None:
+        return new
+    return min(bounds[0], new[0]), max(bounds[1], new[1])
+
+
+def _padded_ylim(bounds, channel):
+    """Applique une marge de 8 % (au minimum `min_pad`) de part et d'autre des bornes."""
+    min_span, min_pad = CHANNEL_YLIM[channel]
+    lo, hi = bounds
+    pad = max(max(hi - lo, min_span) * 0.08, min_pad)
+    return lo - pad, hi + pad
 
 
 class ClickableLabel(QLabel):
@@ -146,6 +216,7 @@ class TelemetryWorker(QThread):
                 # Extraction directe avec inspection temporaire
                 track_name = "Circuit"
                 car_name = "Voiture"
+                user_name = ""
 
                 try:
                     # WeekendInfo et DriverInfo sont des clés racines du YAML iRacing,
@@ -164,6 +235,7 @@ class TelemetryWorker(QThread):
                             if d.get('CarIdx') == my_idx:
                                 car_name = d.get(
                                     'CarScreenNameShort', 'Voiture')
+                                user_name = d.get('UserName', '') or ''
                                 break
                 except Exception as e:
                     print(f"⚠️ Erreur parsing dictionnaire : {e}")
@@ -233,7 +305,8 @@ class TelemetryWorker(QThread):
                         "is_in_pit": is_in_pit,
                         "is_in_garage": is_in_garage,
                         "track_name": track_name,
-                        "car_name": car_name
+                        "car_name": car_name,
+                        "user_name": user_name
                     })
                 else:
                     self.last_lap = -1
@@ -294,6 +367,8 @@ class MainWindow(QMainWindow):
         self.current_lap_buffer = []
 
         self.live_saved_laps = {}
+        # Tous les échantillons live reçus (tous capteurs), conservés pour l'export
+        self._live_samples = []
         self.imported_laps = {}
         self.imported_lap_display_map = {}
         self.saved_lap_lines = {}
@@ -306,6 +381,7 @@ class MainWindow(QMainWindow):
         self._fill_throttle = None
         self._fill_brake = None
         self._blit_bg = None        # fond capturé pour le blitting du curseur
+        self._saved_bounds = {}     # bornes (min, max) des tours sauvegardés affichés
         self._fill_data_len = 0    # longueur des données lors du dernier fill_between
         # Fond complet recalculé au plus toutes les 0.5 s pendant le live (ticks/axes)
         self._full_redraw_interval_s = 0.5
@@ -366,22 +442,21 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(ribbon)
 
-        ctrl_layout = QHBoxLayout()
-
-        # Liste des tours (réduite en largeur et hauteur)
+        # Liste des tours (hauteur limitée ; largeur ajustable via le séparateur)
         self.lap_list = QListWidget()
-        self.lap_list.setMaximumWidth(280)
         self.lap_list.setMinimumWidth(180)
         self.lap_list.setMaximumHeight(220)
         self.lap_list.itemChanged.connect(self.on_lap_selection_changed)
-        ctrl_layout.addWidget(self.lap_list)
 
         # --- PANNEAU DE CONTRÔLE COMPACT ---
         _btn_css = (
             "QPushButton { background:#ffffff; color:#222; border:1px solid #cfcfcf;"
             " border-radius:6px; padding:6px 12px; font-size:12px; }"
             " QPushButton:hover { background:#eef2ff; border-color:#9db4ff; }")
-        # Export feature removed for live-only mode
+        self.btn_export = QPushButton("\U0001F4E4 Exporter tout")
+        self.btn_export.setToolTip("Exporter toutes les données live reçues (CSV ou Excel)")
+        self.btn_export.setStyleSheet(_btn_css)
+        self.btn_export.clicked.connect(self.export_live_data)
         self.btn_import = QPushButton("\U0001F4E5 Importer")
         self.btn_import.setToolTip("Importer des tours (.ibt, .csv, .xlsx)")
         self.btn_import.setStyleSheet(_btn_css)
@@ -399,6 +474,7 @@ class MainWindow(QMainWindow):
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
         ctrl_row.addWidget(self.btn_import)
+        ctrl_row.addWidget(self.btn_export)
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.VLine)
         sep.setStyleSheet("color:#cfcfcf;")
@@ -420,13 +496,23 @@ class MainWindow(QMainWindow):
         ctrl_col.addLayout(ctrl_row)
         ctrl_col.addWidget(self.sector_label)
         ctrl_col.addStretch()
-        ctrl_layout.addLayout(ctrl_col)
 
         # Mini-carte du circuit (dernier tour en gris, tour en cours en rouge)
         self.track_map = TrackMapWidget()
-        ctrl_layout.addWidget(self.track_map)
 
-        layout.addLayout(ctrl_layout)
+        right_panel = QWidget()
+        right_layout = QHBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.addLayout(ctrl_col)
+        right_layout.addWidget(self.track_map)
+
+        # Séparateur entre la liste des tours et le panneau de contrôle : glisser pour élargir
+        ctrl_splitter = QSplitter(Qt.Orientation.Horizontal)
+        ctrl_splitter.addWidget(self.lap_list)
+        ctrl_splitter.addWidget(right_panel)
+        ctrl_splitter.setStretchFactor(1, 1)
+        ctrl_splitter.setSizes([280, 600])
+        layout.addWidget(ctrl_splitter)
 
         # --- THÈME CLAIR (style Garage 61) ---
         plt.rcParams.update({
@@ -511,21 +597,18 @@ class MainWindow(QMainWindow):
 
         # Graphique 1 : Vitesse
         self.ax_speed.set_ylim(0, 310)
-        self.ax_speed.set_yticks([0, 50, 100, 150, 200, 250, 300])
         self.line_speed, = self.ax_speed.plot(
             [], [], color=self.live_col, lw=1.4, animated=True)
         _channel_label(self.ax_speed, "Vitesse (km/h)")
 
         # Graphique 2 : Accélérateur
         self.ax_throttle.set_ylim(-3, 103)
-        self.ax_throttle.set_yticks([0, 25, 50, 75, 100])
         self.line_throttle, = self.ax_throttle.plot(
             [], [], color=self.live_col, lw=1.4, animated=True)
         _channel_label(self.ax_throttle, "Accélérateur (%)")
 
         # Graphique 3 : Frein
         self.ax_brake.set_ylim(-3, 103)
-        self.ax_brake.set_yticks([0, 25, 50, 75, 100])
         self.line_brake, = self.ax_brake.plot(
             [], [], color=self.live_col, lw=1.4, animated=True)
         _channel_label(self.ax_brake, "Frein (%)")
@@ -541,15 +624,12 @@ class MainWindow(QMainWindow):
 
         # Graphique 5 : RPM
         self.ax_rpm.set_ylim(0, 9000)
-        self.ax_rpm.set_yticks([0, 1000, 2000, 3000, 4000,
-                                5000, 6000, 7000, 8000, 9000])
         self.line_rpm, = self.ax_rpm.plot(
             [], [], color=self.live_col, lw=1.4, animated=True)
         _channel_label(self.ax_rpm, "RPM")
 
         # Graphique 6 : Angle volant
         self.ax_steer.set_ylim(-200, 200)
-        self.ax_steer.set_yticks([-200, -100, 0, 100, 200])
         self.line_steer, = self.ax_steer.plot(
             [], [], color=self.live_col, lw=1.4, animated=True)
         _channel_label(self.ax_steer, "Volant (°)")
@@ -685,6 +765,7 @@ class MainWindow(QMainWindow):
         self.track_map.set_live(live, current)
 
     def update_gui(self, data):
+        self._record_live_sample(data)
         lap_time = data["lap_time"]
         speed = data["speed"]
         throttle = data["throttle"]
@@ -711,6 +792,7 @@ class MainWindow(QMainWindow):
         lon = data.get("lon", 0.0)
         self.current_track = data["track_name"]
         self.current_car = data["car_name"]
+        self.current_user = data.get("user_name", "")
         self.label_info.setText(
             f"Piste : {self.current_track} | Voiture : {self.current_car}")
 
@@ -740,7 +822,8 @@ class MainWindow(QMainWindow):
                     print(
                         f"🏁 Tour {self.last_processed_lap} COMPLET sauvegardé ! ({self.current_lap_buffer[-1][0]:.2f}s)")
                     self.add_lap_to_list_widget(
-                        self.last_processed_lap, self.current_lap_buffer[-1][0], origin="Session")
+                        self.last_processed_lap, self.current_lap_buffer[-1][0], origin="Session",
+                        user_name=self.current_user)
             else:
                 if (is_in_garage or is_in_pit) and self.current_lap_buffer:
                     print(
@@ -889,12 +972,39 @@ class MainWindow(QMainWindow):
 
         self._plot_dirty = True
 
+    def _apply_data_ylims(self):
+        """Cale l'échelle Y de chaque graphique sur les min/max réels (tours live + sauvegardés)."""
+        bounds = dict(self._saved_bounds)
+        if self.time_data:
+            live = {
+                'speed': self.speed_data, 'throttle': self.throttle_data,
+                'brake': self.brake_data, 'gear': self.gear_data,
+                'rpm': self.rpm_data, 'steer': self.steer_data,
+            }
+            for key, values in live.items():
+                bounds[key] = _merge_bounds(bounds.get(key), values)
+
+        axes = {'speed': self.ax_speed, 'throttle': self.ax_throttle,
+                'brake': self.ax_brake, 'gear': self.ax_gear,
+                'rpm': self.ax_rpm, 'steer': self.ax_steer}
+        for key, ax in axes.items():
+            if bounds.get(key) is None:
+                continue
+            new_lo, new_hi = _padded_ylim(bounds[key], key)
+            old_lo, old_hi = ax.get_ylim()
+            if (abs(new_lo - old_lo) > 1e-6 * max(1.0, abs(old_lo))
+                    or abs(new_hi - old_hi) > 1e-6 * max(1.0, abs(old_hi))):
+                ax.set_ylim(new_lo, new_hi)
+                # Le fond blitté contient les anciennes graduations : le recapturer
+                self._blit_bg = None
+
     def _flush_plot(self):
         """Appelé par le QTimer : redessine le canvas seulement si nécessaire."""
         if not self._plot_dirty:
             return
 
         self._refresh_track_map()
+        self._apply_data_ylims()
 
         # Recréer fill_between seulement si les données ont changé de taille
         cur_len = len(self.time_data)
@@ -1004,14 +1114,15 @@ class MainWindow(QMainWindow):
         self._blit_bg = None
         self._plot_dirty = True
 
-    def add_lap_to_list_widget(self, lap_num, total_time, origin="Session", labels=None, display_num=None):
+    def add_lap_to_list_widget(self, lap_num, total_time, origin="Session", labels=None, display_num=None, user_name=""):
         for i in range(self.lap_list.count()):
             it = self.lap_list.item(i)
             if it.data(256) == lap_num and it.data(257) == origin:
                 return
 
-        prefix = "🔴 [Session]" if origin == "Session" else "🔵 [Import]"
+        tag = "Live" if origin == "Session" else "Import"
         label_num = display_num if display_num is not None else lap_num
+        user_part = f"{user_name} " if user_name else ""
 
         tag_parts = []
         if labels:
@@ -1026,7 +1137,7 @@ class MainWindow(QMainWindow):
         label_str = ("  " + " | ".join(tag_parts)) if tag_parts else ""
 
         item = QListWidgetItem(
-            f"{prefix} Tour {label_num} — {total_time:.2f}s{label_str}")
+            f"[{tag}] {user_part}Tour {label_num} {_format_lap_time(total_time)}{label_str}")
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(Qt.CheckState.Unchecked)
         item.setData(256, lap_num)
@@ -1061,6 +1172,7 @@ class MainWindow(QMainWindow):
         self.saved_view_active = len(laps_to_show) > 0
 
         max_x = 0
+        saved_bounds = {}
         sector_rows = []  # (label, color, (s1, s2, s3))
         for idx, lap in enumerate(laps_to_show):
             k = lap["id"]
@@ -1092,6 +1204,22 @@ class MainWindow(QMainWindow):
                 ys_steer = [p[7] for p in pts] if has_steer else [0] * len(pts)
 
                 max_x = max(max_x, max(xs))
+
+                saved_bounds['speed'] = _merge_bounds(
+                    saved_bounds.get('speed'), ys_speed)
+                if has_extended_telemetry:
+                    saved_bounds['throttle'] = _merge_bounds(
+                        saved_bounds.get('throttle'), ys_throt)
+                    saved_bounds['brake'] = _merge_bounds(
+                        saved_bounds.get('brake'), ys_brake)
+                    saved_bounds['gear'] = _merge_bounds(
+                        saved_bounds.get('gear'), ys_gear)
+                if has_rpm:
+                    saved_bounds['rpm'] = _merge_bounds(
+                        saved_bounds.get('rpm'), ys_rpm)
+                if has_steer:
+                    saved_bounds['steer'] = _merge_bounds(
+                        saved_bounds.get('steer'), ys_steer)
 
                 if origin == "Session":
                     label_name = f"T{k}"
@@ -1141,6 +1269,9 @@ class MainWindow(QMainWindow):
         # Carte : masquer la trajectoire live quand on compare des tours sauvés
         # Mini‑carte complètement supprimée.
 
+        self._saved_bounds = saved_bounds
+        self._apply_data_ylims()
+
         # Série de référence (1er tour coché) pour le curseur et les secteurs
         self._sector_bounds_x = self._compute_sector_bounds(
             self._get_reference_series())
@@ -1150,12 +1281,13 @@ class MainWindow(QMainWindow):
         self._blit_bg = None  # invalider le fond pour le prochain redessin
         self._plot_dirty = True
 
-    def _process_imported_sessions(self, sessions, sessions_last_pit, sessions_had_off_track=None, sessions_first_in_pit=None, origin="Import", display_nums=None):
+    def _process_imported_sessions(self, sessions, sessions_last_pit, sessions_had_off_track=None, sessions_first_in_pit=None, origin="Import", display_nums=None, user_name="", user_names=None):
         """Importe tous les tours et leur attribue des étiquettes.
 
         Étiquettes possibles : 'pit_out', 'off_track', 'incomplete', 'fastest'.
         Aucun tour n'est filtré — tous les tours du fichier .ibt sont importés.
-        `display_nums` (optionnel) donne le libellé affiché pour chaque clé de `sessions`.
+        `display_nums` (optionnel) donne le numéro de tour affiché pour chaque clé de `sessions`.
+        `user_names` (optionnel) donne le pilote de chaque clé ; sinon `user_name` est utilisé.
         """
         if not sessions:
             return 0
@@ -1174,6 +1306,7 @@ class MainWindow(QMainWindow):
         uid_to_norm = {}
         uid_to_labels = {}
         uid_to_display = {}
+        uid_to_user = {}
         uid_to_duration = {}
 
         for ln, pts in sessions.items():
@@ -1206,6 +1339,7 @@ class MainWindow(QMainWindow):
             uid_to_labels[uid] = labels
             uid_to_display[uid] = display_nums.get(
                 ln, ln) if display_nums else ln
+            uid_to_user[uid] = user_names.get(ln, user_name) if user_names else user_name
             uid_to_duration[uid] = duration
 
         # Tour le plus rapide parmi les tours propres (pas incomplete, pas pit_out)
@@ -1230,7 +1364,8 @@ class MainWindow(QMainWindow):
 
             self.add_lap_to_list_widget(
                 uid, norm[-1][0], origin=origin,
-                labels=labels, display_num=self.imported_lap_display_map[uid])
+                labels=labels, display_num=self.imported_lap_display_map[uid],
+                user_name=uid_to_user[uid])
             added += 1
 
         return added
@@ -1286,7 +1421,7 @@ class MainWindow(QMainWindow):
                 gtxt = "" if gap <= 0.001 else f" <span style='color:#888'>(+{gap:.2f})</span>"
                 cells += f"<td>{fmt(sec[s])}{gtxt}</td>"
             html += (f"<tr><td><b style='color:{color}'>■</b> {name}</td>"
-                     f"{cells}<td><b>{fmt(total)}</b></td></tr>")
+                     f"{cells}<td><b>{_format_lap_time(total)}</b></td></tr>")
         html += "</table>"
         self.sector_label.setText(html)
 
@@ -1646,7 +1781,41 @@ class MainWindow(QMainWindow):
         self._apply_axes_tick_visibility()
         self.redraw_saved_laps()
 
-    # Export removed — use import from iRacing telemetry folder instead
+    def _record_live_sample(self, data):
+        row = dict(data)
+        row["source"] = self._active_source
+        row["wall_time"] = time.time()
+        self._live_samples.append(row)
+
+    def export_live_data(self):
+        if not self._live_samples:
+            print("❌ Aucune donnée live à exporter.")
+            return
+
+        from datetime import datetime
+        date_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        track_clean = self.current_track.replace(' ', '_')
+        default_name = f"{date_str}_{track_clean}_live.csv"
+
+        filepath, _ = QFileDialog.getSaveFileName(
+            self, "Exporter toutes les données live", default_name,
+            "CSV (*.csv);;Excel (*.xlsx)")
+        if not filepath:
+            return
+
+        path = Path(filepath)
+        if path.suffix.lower() not in ('.csv', '.xlsx'):
+            path = path.with_suffix('.csv')
+        try:
+            df = pd.DataFrame(self._live_samples)
+            if path.suffix.lower() == '.xlsx':
+                df.to_excel(path, index=False)
+            else:
+                # Même convention que l'import : séparateur « ; » et décimale « , »
+                df.to_csv(path, sep=';', decimal=',', index=False, encoding='utf-8-sig')
+            print(f"📤 {len(df)} échantillons exportés : {path}")
+        except Exception as e:
+            print(f"❌ Erreur lors de l'exportation : {e}")
 
     def import_laps_from_excel(self):
         # Support uniquement .ibt (manuel) — ouvrir un fichier .ibt et parser via irsdk.IBT
@@ -1753,7 +1922,8 @@ class MainWindow(QMainWindow):
             # étiqueter et importer tous les tours
             added = self._process_imported_sessions(
                 sessions, sessions_last_pit,
-                sessions_had_off_track, sessions_first_in_pit, origin="Import")
+                sessions_had_off_track, sessions_first_in_pit, origin="Import",
+                user_name=_ibt_user_name(filepath))
             print(
                 f"📥 Import .ibt réussi : {filepath} — tours ajoutés: {added}")
 
@@ -1784,14 +1954,15 @@ class MainWindow(QMainWindow):
             # Position absente (ex. CSV sans position_x/z) : la carte ignore les points à 0
             has_pos = 'position_x' in df.columns and 'position_z' in df.columns
 
-            sessions, display = {}, {}
+            sessions, display, users = {}, {}, {}
             key, prev_group, prev_time = 0, None, None
             for row in df.itertuples(index=False):
                 group = (row.pilote, row.tour)
                 if group != prev_group or row.temps_ms < prev_time:
                     key += 1
                     sessions[key] = []
-                    display[key] = f"{row.pilote} {row.tour}"
+                    display[key] = row.tour
+                    users[key] = str(row.pilote)
                 prev_group, prev_time = group, row.temps_ms
                 # Même format que l'import .ibt : temps en s, gaz/frein en %, volant en degrés
                 sessions[key].append((
@@ -1804,7 +1975,7 @@ class MainWindow(QMainWindow):
                     float(row.position_x) if has_pos else 0.0))
 
             added = self._process_imported_sessions(
-                sessions, {}, {}, {}, origin="Import", display_nums=display)
+                sessions, {}, {}, {}, origin="Import", display_nums=display, user_names=users)
             print(
                 f"Import CSV/Excel réussi : {filepath} - tours ajoutés: {added}")
             self.redraw_saved_laps()
@@ -1968,7 +2139,8 @@ class MainWindow(QMainWindow):
 
             added = self._process_imported_sessions(
                 sessions, sessions_last_pit,
-                sessions_had_off_track, sessions_first_in_pit, origin="Import")
+                sessions_had_off_track, sessions_first_in_pit, origin="Import",
+                user_name=_ibt_user_name(filepath))
 
             ibt.close()
             print(
