@@ -15,8 +15,9 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QWidget,
                              QSplitter, QCheckBox)
 from PyQt6.QtCore import QThread, pyqtSignal, Qt, QTimer
 import matplotlib.pyplot as plt
-from f1_source import F1TelemetryWorker, STEER_LOCK_DEG
-from track_map_widget import TrackMapWidget
+from f1_source import F1TelemetryWorker, STEER_LOCK_DEG, UNKNOWN_TRACK_NAME
+from track_map_data import get_track_boundaries
+from track_map_widget import TrackMapPanel
 from chart_panel import ChartPanel, DetachedChartWindow, interp_line_y
 
 
@@ -364,16 +365,25 @@ class MainWindow(QMainWindow):
         self.current_lap_buffer = []
 
         self.live_saved_laps = {}
+        self._live_lap_display_numbers = {}
+        self._live_track_modes = {}
+        self._live_track_names = {}
         # Tous les échantillons live reçus (tous capteurs), conservés pour l'export
         self._live_samples = []
         self.imported_laps = {}
         self.imported_lap_display_map = {}
+        # "iracing" = GPS; "f1" = coordonnées monde en mètres
+        self._imported_track_mode = {}
+        self._imported_track_names = {}
+        self._auto_imported_ibts = set()
+        self._imports_generation = 0
         self.saved_lap_lines = {}
 
         self.last_processed_lap = -1
         self.saved_view_active = False
         self.current_track = "Circuit"
         self.current_car = "Voiture"
+        self._known_track_identity = None
         self._plot_dirty = False
         self._fills = {}            # remplissages sous les courbes live (clé : 'throttle'/'brake')
         self._saved_bounds = {}     # bornes (min, max) des tours sauvegardés affichés
@@ -462,6 +472,13 @@ class MainWindow(QMainWindow):
         self.btn_import.setToolTip("Importer des tours (.ibt, .csv, .xlsx)")
         self.btn_import.setStyleSheet(_btn_css)
         self.btn_import.clicked.connect(self.import_laps_from_excel)
+        self.btn_clear_imports = QPushButton("Vider les imports")
+        self.btn_clear_imports.setToolTip(
+            "Retirer les tours importés sans supprimer les fichiers d'origine")
+        self.btn_clear_imports.setStyleSheet(
+            _btn_css + " QPushButton:disabled { color:#aaa; }")
+        self.btn_clear_imports.setEnabled(False)
+        self.btn_clear_imports.clicked.connect(self.clear_imports)
 
         xaxis_label = QLabel("Axe X :")
         xaxis_label.setStyleSheet("font-size: 12px; font-weight: bold;")
@@ -475,6 +492,7 @@ class MainWindow(QMainWindow):
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
         ctrl_row.addWidget(self.btn_import)
+        ctrl_row.addWidget(self.btn_clear_imports)
         ctrl_row.addWidget(self.btn_export)
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.VLine)
@@ -498,14 +516,19 @@ class MainWindow(QMainWindow):
         ctrl_col.addWidget(self.sector_label)
         ctrl_col.addStretch()
 
-        # Mini-carte du circuit (dernier tour en gris, tour en cours en rouge)
-        self.track_map = TrackMapWidget()
+        # Mini-carte : piste en gris, tours superposés en couleur
+        self.track_map_panel = TrackMapPanel()
+        self.track_map_panel.detach_toggled.connect(
+            self._toggle_track_map_detached)
+        self.track_map = self.track_map_panel.map
+        self._track_map_identity = None
 
         right_panel = QWidget()
         right_layout = QHBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.addLayout(ctrl_col)
-        right_layout.addWidget(self.track_map)
+        right_layout.addWidget(self.track_map_panel)
+        self._track_map_layout = right_layout
 
         # Séparateur entre la liste des tours et le panneau de contrôle : glisser pour élargir
         ctrl_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -734,15 +757,33 @@ class MainWindow(QMainWindow):
 
     F1_ACTIVE_TIMEOUT_S = 2.0
 
+    @staticmethod
+    def _known_track_name(track_name):
+        return (isinstance(track_name, str) and bool(track_name.strip())
+                and track_name.casefold() not in ("circuit", UNKNOWN_TRACK_NAME.casefold()))
+
     def _on_f1_data(self, data):
         self._f1_last_seen = time.monotonic()
+        if (not self._known_track_name(data.get("track_name"))
+                and self._known_track_identity
+                and self._known_track_identity[0] != "f1"):
+            return
         self._set_active_source("f1")
         self.update_gui(data)
 
     def _on_iracing_data(self, data):
-        # Les dicts iRacing (y compris « hors ligne ») sont ignorés tant que F1 émet
+        if (not data.get("lap_num")
+                and data.get("track_name") == "Circuit"
+                and data.get("car_name") == "Voiture"
+                and data.get("is_in_garage", False)):
+            return
+        # F1 reste prioritaire tant que ses paquets arrivent.
         if (self._active_source == "f1"
                 and time.monotonic() - self._f1_last_seen < self.F1_ACTIVE_TIMEOUT_S):
+            return
+        if (not self._known_track_name(data.get("track_name"))
+                and self._known_track_identity
+                and self._known_track_identity[0] != "iracing"):
             return
         self._set_active_source("iracing")
         self.update_gui(data)
@@ -751,14 +792,25 @@ class MainWindow(QMainWindow):
         if source == self._active_source:
             return
         print(f"Source de télémétrie : {source}")
+        if self._active_source is not None:
+            self.session_start_epoch = None
+            self._session_track_name = None
+            self._last_imported_ibt = None
+            self._auto_imported_ibts.clear()
+            self._imports_generation += 1
         self._active_source = source
+        self._track_map_identity = None
+        self.track_map.set_boundaries(None, None)
         # Pas de sauvegarde à la bascule : le tour partiel n'appartient pas à la nouvelle source
         self._reset_lap_buffers()
         self.last_processed_lap = -1
         self._track_base_points = []
         self.track_map.set_base([])
+        self.track_map.set_markers(None, [])
 
     def _reset_lap_buffers(self):
+        had_live_data = bool(self.current_lap_buffer or self.time_data) or any(
+            len(line.get_xdata()) for line in self._live_lines)
         for buf in (self.time_data, self.speed_data, self.throttle_data,
                     self.brake_data, self.gear_data, self.dist_data,
                     self.rpm_data, self.steer_data, self.lat_data,
@@ -768,32 +820,202 @@ class MainWindow(QMainWindow):
         self._last_time_for_pos = None
         self._last_posx = 0.0
         self._last_posy = 0.0
+        if had_live_data:
+            for line in self._live_lines:
+                line.set_data([], [])
+                line.set_visible(False)
+            self._fill_data_len = -1
+            self.track_map.set_live([], None)
+            self._update_cursor_markers_only()
+            self._update_cursor_texts_only()
+            self._update_track_cursor()
+            self._plot_dirty = True
 
-    def _project_track_point(self, lat, lon):
+    def _reset_track_session(self):
+        self._reset_lap_buffers()
+        self.last_processed_lap = -1
+        for collection in (self.live_saved_laps, self._live_lap_display_numbers,
+                           self._live_track_modes,
+                           self._live_track_names, self.imported_laps,
+                           self.imported_lap_display_map, self._imported_track_mode,
+                           self._imported_track_names):
+            collection.clear()
+        self._live_samples.clear()
+        self.lap_list.clear()
+        self.btn_clear_imports.setEnabled(False)
+        self.saved_view_active = False
+        self._track_base_points = []
+        self._track_map_identity = None
+        self.track_map.clear()
+        self._cursor_x = None
+        self._cursor_active = False
+        self._sector_bounds_x = None
+        self._zoomed_sector = None
+        for line in self._live_lines:
+            line.set_data([], [])
+            line.set_visible(False)
+        for line in self.cursor_lines.values():
+            line.set_alpha(0.0)
+        for text in self.cursor_texts.values():
+            text.set_visible(False)
+        for markers in self.cursor_markers.values():
+            for marker in markers.values():
+                marker.set_visible(False)
+        for texts in self.cursor_extra_texts.values():
+            for text in texts.values():
+                text.set_visible(False)
+        self._fill_data_len = -1
+        self._set_shared_xlim(0, 10, invalidate=False)
+        self.session_start_epoch = None
+        self._session_track_name = None
+        self._last_imported_ibt = None
+        self._auto_imported_ibts.clear()
+        self._imports_generation += 1
+
+    def _project_track_point(self, lat, lon, source=None):
         # F1 : lat/lon transportent Z/X du monde (mètres) ; iRacing : degrés GPS
-        if self._active_source == "f1":
+        if (source or self._active_source) == "f1":
             return (lon, lat)
-        return (lon * math.cos(math.radians(lat)), lat)
+        meters_per_degree = 111_320.0
+        return (lon * math.cos(math.radians(lat)) * meters_per_degree,
+                lat * meters_per_degree)
 
-    def _track_points(self, buffer):
+    def _track_points(self, buffer, source=None):
+        source = source or self._active_source
         pts = []
         for row in buffer:
             lat, lon = row[8], row[9]
-            if lat == 0.0 and lon == 0.0:
+            if (not math.isfinite(lat) or not math.isfinite(lon)
+                    or (lat == 0.0 and lon == 0.0)):
                 continue
-            pts.append(self._project_track_point(lat, lon))
+            pts.append(self._project_track_point(lat, lon, source))
+        if pts and source != "f1":
+            origin_x, origin_y = pts[0]
+            pts = [(x - origin_x, y - origin_y) for x, y in pts]
         return pts
+
+    def _update_track_map_boundaries(self, source=None, track_name=None):
+        source = source if source is not None else (self._active_source or "")
+        track_name = track_name if track_name is not None else (self.current_track or "")
+        identity = (source.casefold(), track_name.casefold())
+        if identity == self._track_map_identity:
+            return False
+
+        if self._track_map_identity is not None:
+            self.track_map.reset_zoom()
+        boundaries = get_track_boundaries(source, track_name)
+        if boundaries is None:
+            self.track_map.set_boundaries(None, None)
+        else:
+            self.track_map.set_boundaries(*boundaries)
+        self._track_map_identity = identity
+        return True
+
+    def _track_markers(self, buffer, source=None):
+        valid_rows = [
+            row for row in buffer
+            if len(row) >= 10 and math.isfinite(row[8]) and math.isfinite(row[9])
+            and not (row[8] == 0.0 and row[9] == 0.0)
+        ]
+        points = self._track_points(valid_rows, source)
+        if len(points) < 2:
+            return None, []
+
+        distances = []
+        for index, row in enumerate(valid_rows):
+            try:
+                distance = float(row[5])
+            except (TypeError, ValueError):
+                distance = float(index)
+            distances.append(distance if math.isfinite(distance) else float(index))
+        distance_start = distances[0]
+        distance_span = max(distances) - distance_start
+        if distance_span <= 0:
+            marker_indices = [len(points) // 6, len(points) // 2,
+                              (len(points) * 5) // 6]
+        else:
+            marker_indices = [
+                min(range(len(distances)),
+                    key=lambda i: abs(distances[i] - (distance_start + distance_span * fraction)))
+                for fraction in (1 / 6, 1 / 2, 5 / 6)
+            ]
+        sectors = [(points[index], f"S{sector}")
+                   for sector, index in enumerate(marker_indices, start=1)]
+        return points[0], sectors
+
+    def _track_cursor_point(self, buffer, x, source):
+        if not buffer:
+            return None
+
+        x_col = 5 if self.x_axis_mode == "distance" and len(buffer[0]) >= 6 else 0
+        samples = []
+        for row in buffer:
+            if len(row) < 10:
+                continue
+            sample_x, lat, lon = row[x_col], row[8], row[9]
+            if (not math.isfinite(sample_x) or not math.isfinite(lat)
+                    or not math.isfinite(lon) or (lat == 0.0 and lon == 0.0)):
+                continue
+            samples.append((float(sample_x), float(lat), float(lon)))
+
+        if len(samples) < 2:
+            return None
+        xs = np.asarray([sample[0] for sample in samples], dtype=float)
+        if x < xs[0] or x > xs[-1]:
+            return None
+
+        lat = float(np.interp(x, xs, [sample[1] for sample in samples]))
+        lon = float(np.interp(x, xs, [sample[2] for sample in samples]))
+        point = self._project_track_point(lat, lon, source)
+        if source == "f1":
+            return point
+        origin = self._project_track_point(samples[0][1], samples[0][2], source)
+        return (point[0] - origin[0], point[1] - origin[1])
 
     def _set_track_base(self, buffer):
         self._track_base_points = self._track_points(buffer)
         self.track_map.set_base(self._track_base_points)
+        start, sectors = self._track_markers(buffer)
+        self.track_map.set_markers(start, sectors)
+
+    def _map_matches_live(self):
+        if self._track_map_identity is None:
+            return True
+        source, track = self._track_map_identity
+        return (source == (self._active_source or "").casefold()
+                and (not self._known_track_name(self.current_track)
+                     or track == self.current_track.casefold()))
 
     def _refresh_track_map(self):
-        live = self._track_points(self.current_lap_buffer)
+        if not self._map_matches_live():
+            live = []
+        else:
+            live = self._track_points(self.current_lap_buffer)
         current = live[-1] if live else None
         self.track_map.set_live(live, current)
 
     def update_gui(self, data):
+        track_name = data.get("track_name")
+        if self._known_track_name(track_name):
+            identity = (self._active_source, track_name.casefold())
+            if (self._known_track_identity is not None
+                    and identity[1] != self._known_track_identity[1]):
+                self._reset_track_session()
+            elif self._known_track_identity is None:
+                for lap_id, name in self._live_track_names.items():
+                    if (self._live_track_modes.get(lap_id) == self._active_source
+                            and not self._known_track_name(name)):
+                        self._live_track_names[lap_id] = track_name
+                for sample in self._live_samples:
+                    if (sample["source"] == self._active_source
+                            and not self._known_track_name(sample.get("track_name"))):
+                        sample["track_name"] = track_name
+                self._track_map_identity = None
+            self._known_track_identity = identity
+        elif (self._known_track_identity is not None
+              and self._known_track_identity[0] == self._active_source):
+            data = dict(data, track_name=self.current_track)
+
         self._record_live_sample(data)
         lap_time = data["lap_time"]
         speed = data["speed"]
@@ -820,6 +1042,11 @@ class MainWindow(QMainWindow):
         lat = data.get("lat", 0.0)
         lon = data.get("lon", 0.0)
         self.current_track = data["track_name"]
+        if self.saved_view_active or self.imported_laps:
+            if self._track_map_identity is None:
+                self.redraw_saved_laps()
+        elif self._update_track_map_boundaries():
+            self.redraw_saved_laps()
         self.current_car = data["car_name"]
         self.current_user = data.get("user_name", "")
         self.label_info.setText(
@@ -841,18 +1068,34 @@ class MainWindow(QMainWindow):
         gear_str = "R" if gear == -1 else ("N" if gear == 0 else str(gear))
 
         # --- DÉTECTION DU CHANGEMENT OU DE L'ANNULATION DU TOUR ---
+        if self.last_processed_lap < 0:
+            self.last_processed_lap = lap_num
         if lap_time == 0.0 or (len(self.time_data) > 0 and lap_time < self.time_data[-1]) or is_in_garage or is_in_pit:
 
-            if self.current_lap_buffer and self.last_processed_lap > 0 and not in_outlap and not is_in_garage and not is_in_pit:
+            if (self.current_lap_buffer and self.last_processed_lap > 0
+                    and lap_num > self.last_processed_lap
+                    and not in_outlap and not is_in_garage and not is_in_pit):
                 if self.current_lap_buffer[-1][0] > 10.0:
-                    self.live_saved_laps[self.last_processed_lap] = list(
-                        self.current_lap_buffer)
+                    lap_id = self.last_processed_lap
+                    if lap_id in self.live_saved_laps:
+                        suffix = len(self.live_saved_laps)
+                        lap_id = f"{self._active_source}-{self.last_processed_lap}-{suffix}"
+                        while lap_id in self.live_saved_laps:
+                            suffix += 1
+                            lap_id = f"{self._active_source}-{self.last_processed_lap}-{suffix}"
+                    self.live_saved_laps[lap_id] = list(self.current_lap_buffer)
+                    self._live_lap_display_numbers[lap_id] = self.last_processed_lap
+                    self._live_track_modes[lap_id] = (
+                        self._active_source or "iracing")
+                    self._live_track_names[lap_id] = self.current_track
                     self._set_track_base(self.current_lap_buffer)
                     print(
                         f"🏁 Tour {self.last_processed_lap} COMPLET sauvegardé ! ({self.current_lap_buffer[-1][0]:.2f}s)")
                     self.add_lap_to_list_widget(
-                        self.last_processed_lap, self.current_lap_buffer[-1][0], origin="Session",
+                        lap_id, self.current_lap_buffer[-1][0], origin="Session",
+                        display_num=self.last_processed_lap,
                         user_name=self.current_user)
+                    self.redraw_saved_laps()
             else:
                 if (is_in_garage or is_in_pit) and self.current_lap_buffer:
                     print(
@@ -1227,6 +1470,25 @@ class MainWindow(QMainWindow):
         self._detached_windows[key] = window
         panel.set_detached(True)
 
+    def _toggle_track_map_detached(self, key):
+        if key in self._detached_windows:
+            self._detached_windows[key].close()
+            return
+        panel = self.track_map_panel
+        self._track_map_layout.removeWidget(panel)
+        window = DetachedChartWindow(panel)
+        window.closed.connect(self._reattach_track_map)
+        self._detached_windows[key] = window
+        panel.set_detached(True)
+
+    def _reattach_track_map(self, key):
+        window = self._detached_windows.pop(key, None)
+        self._track_map_layout.addWidget(self.track_map_panel)
+        self.track_map_panel.show()
+        self.track_map_panel.set_detached(False)
+        if window is not None:
+            window.deleteLater()
+
     def _reattach_chart(self, key):
         window = self._detached_windows.pop(key, None)
         panel = self._panel_by_key[key]
@@ -1277,6 +1539,22 @@ class MainWindow(QMainWindow):
     def on_lap_selection_changed(self, item):
         self.redraw_saved_laps()
 
+    def clear_imports(self):
+        self._imports_generation += 1
+        for i in reversed(range(self.lap_list.count())):
+            if self.lap_list.item(i).data(257) != "Session":
+                self.lap_list.takeItem(i)
+        self.imported_laps.clear()
+        self.imported_lap_display_map.clear()
+        self._imported_track_mode.clear()
+        self._imported_track_names.clear()
+        self.btn_clear_imports.setEnabled(False)
+        self.label_info.setText(
+            f"Piste : {self.current_track} | Voiture : {self.current_car}")
+        self.redraw_saved_laps()
+        self._update_cursor_markers_only()
+        self._update_cursor_texts_only()
+
     def redraw_saved_laps(self):
         """Redessine proprement l'ensemble des overlays sur tous les graphiques concernés."""
         # Nettoyage des anciennes courbes d'overlay
@@ -1289,7 +1567,6 @@ class MainWindow(QMainWindow):
         self.saved_lap_lines.clear()
 
         # Reset du zoom secteur
-        # Les trajectoires de mini‑carte ont été retirées.
         self._zoomed_sector = None
 
         laps_to_show = []
@@ -1300,6 +1577,53 @@ class MainWindow(QMainWindow):
                     {"id": it.data(256), "origin": it.data(257)})
 
         self.saved_view_active = len(laps_to_show) > 0
+        map_source = self._active_source or ""
+        map_track = self.current_track or ""
+        map_candidates = laps_to_show
+        if not map_candidates and self.imported_laps:
+            map_candidates = [
+                {"id": self.lap_list.item(i).data(256),
+                 "origin": self.lap_list.item(i).data(257)}
+                for i in reversed(range(self.lap_list.count()))
+                if self.lap_list.item(i).data(257) != "Session"
+                and (not self._known_track_name(map_track)
+                     or self._known_track_name(self._imported_track_names.get(
+                         self.lap_list.item(i).data(256))))
+            ]
+        if not map_candidates and not self._known_track_name(map_track):
+            map_candidates = [
+                {"id": self.lap_list.item(i).data(256),
+                 "origin": self.lap_list.item(i).data(257)}
+                for i in range(self.lap_list.count())
+            ]
+        fallback = None
+        for lap in map_candidates:
+            lap_id = lap["id"]
+            origin = lap["origin"]
+            pts = (self.live_saved_laps.get(lap_id, [])
+                   if origin == "Session"
+                   else self.imported_laps.get(lap_id, []))
+            if not pts:
+                continue
+            lap_source = (self._live_track_modes.get(lap_id, "iracing")
+                          if origin == "Session"
+                          else self._imported_track_mode.get(lap_id, "iracing"))
+            lap_track = (self._live_track_names.get(lap_id)
+                         if origin == "Session"
+                         else self._imported_track_names.get(lap_id))
+            if fallback is None:
+                fallback = (lap_source, lap_track)
+            if laps_to_show or self._known_track_name(lap_track):
+                fallback = (lap_source, lap_track)
+                break
+        if fallback is not None:
+            map_source, lap_track = fallback
+            if self._known_track_name(lap_track):
+                map_track = lap_track
+                if not self._known_track_name(self.current_track):
+                    self.label_info.setText(
+                        f"Piste : {map_track} | Voiture : {self.current_car}")
+        self._update_track_map_boundaries(map_source, map_track)
 
         max_x = 0
         saved_bounds = {}
@@ -1352,7 +1676,7 @@ class MainWindow(QMainWindow):
                         saved_bounds.get('steer'), ys_steer)
 
                 if origin == "Session":
-                    label_name = f"T{k}"
+                    label_name = f"T{self._live_lap_display_numbers.get(k, k)}"
                 else:
                     disp = self.imported_lap_display_map.get(k, k)
                     label_name = f"I-T{disp}"
@@ -1375,12 +1699,41 @@ class MainWindow(QMainWindow):
                 self.saved_lap_lines[f"{origin}_{k}"] = [
                     ln_sp, ln_th, ln_bk, ln_gr, ln_rp, ln_st]
 
-                # Trajectoire sur la mini-carte (GPS ou reconstruite)
-                # mini‑carte supprimée — pas de tracé de trajectoire ici
-
                 sectors = self._compute_sectors(pts)
                 if sectors is not None:
                     sector_rows.append((label_name, color, sectors))
+
+        track_overlays = []
+        track_start = None
+        track_sectors = []
+        for idx, lap in enumerate(laps_to_show):
+            lap_id = lap["id"]
+            origin = lap["origin"]
+            pts = (self.live_saved_laps.get(lap_id, [])
+                   if origin == "Session"
+                   else self.imported_laps.get(lap_id, []))
+            if not pts:
+                continue
+
+            source = (self._live_track_modes.get(lap_id, "iracing")
+                      if origin == "Session"
+                      else self._imported_track_mode.get(lap_id, "iracing"))
+            if source != map_source:
+                continue
+            lap_track_name = (self._live_track_names.get(lap_id)
+                              if origin == "Session"
+                              else self._imported_track_names.get(lap_id))
+            if (map_track and lap_track_name
+                    and lap_track_name.casefold() != map_track.casefold()):
+                continue
+            track_points = self._track_points(pts, source)
+            if len(track_points) < 2:
+                continue
+
+            color = self._lap_palette[idx % len(self._lap_palette)]
+            track_overlays.append((track_points, color))
+            if track_start is None:
+                track_start, track_sectors = self._track_markers(pts, source)
 
         live_x = self.get_x_data()
         current_max_x = live_x[-1] if live_x else 0
@@ -1398,8 +1751,17 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # Carte : masquer la trajectoire live quand on compare des tours sauvés
-        # Mini‑carte complètement supprimée.
+        self.track_map.set_overlays(track_overlays)
+        if track_overlays:
+            self.track_map.set_base(track_overlays[0][0])
+            self.track_map.set_markers(track_start, track_sectors)
+        else:
+            self.track_map.set_base(
+                self._track_base_points if self._map_matches_live() else [])
+            if not self._map_matches_live():
+                self.track_map.set_markers(None, [])
+        self._refresh_track_map()
+        self._update_track_cursor()
 
         self._saved_bounds = saved_bounds
         self._apply_data_ylims()
@@ -1413,7 +1775,11 @@ class MainWindow(QMainWindow):
         self._apply_pedal_visibility()
         self._invalidate_backgrounds()
 
-    def _process_imported_sessions(self, sessions, sessions_last_pit, sessions_had_off_track=None, sessions_first_in_pit=None, origin="Import", display_nums=None, user_name="", user_names=None):
+    def _process_imported_sessions(
+            self, sessions, sessions_last_pit, sessions_had_off_track=None,
+            sessions_first_in_pit=None, origin="Import", display_nums=None,
+            user_name="", user_names=None, projection="iracing",
+            projections=None, track_name=None, track_names=None):
         """Importe tous les tours et leur attribue des étiquettes.
 
         Étiquettes possibles : 'pit_out', 'off_track', 'incomplete', 'fastest'.
@@ -1440,6 +1806,8 @@ class MainWindow(QMainWindow):
         uid_to_display = {}
         uid_to_user = {}
         uid_to_duration = {}
+        uid_to_projection = {}
+        uid_to_track_name = {}
 
         for ln, pts in sessions.items():
             if not pts or len(pts) < 2:
@@ -1473,6 +1841,10 @@ class MainWindow(QMainWindow):
                 ln, ln) if display_nums else ln
             uid_to_user[uid] = user_names.get(ln, user_name) if user_names else user_name
             uid_to_duration[uid] = duration
+            uid_to_projection[uid] = (
+                projections.get(ln, projection) if projections else projection)
+            uid_to_track_name[uid] = (
+                track_names.get(ln, track_name) if track_names else track_name)
 
         # Tour le plus rapide parmi les tours propres (pas incomplete, pas pit_out)
         clean_laps = [(uid, uid_to_duration[uid])
@@ -1489,6 +1861,8 @@ class MainWindow(QMainWindow):
                 labels = ['fastest'] + labels
 
             self.imported_laps[uid] = norm
+            self._imported_track_mode[uid] = uid_to_projection[uid]
+            self._imported_track_names[uid] = uid_to_track_name[uid]
             try:
                 self.imported_lap_display_map[uid] = int(uid_to_display[uid])
             except Exception:
@@ -1500,6 +1874,8 @@ class MainWindow(QMainWindow):
                 user_name=uid_to_user[uid])
             added += 1
 
+        if added:
+            self.btn_clear_imports.setEnabled(True)
         return added
 
     def _compute_sectors(self, pts):
@@ -1653,6 +2029,7 @@ class MainWindow(QMainWindow):
         # Toujours mettre à jour la ligne verticale immédiatement.
         self._update_cursor_lines_only()
         self._update_cursor_markers_only()
+        self._update_track_cursor()
 
         # Les bulles texte sont plus coûteuses : on les cadence en mode perf.
         now_ms = time.perf_counter() * 1000.0
@@ -1674,7 +2051,44 @@ class MainWindow(QMainWindow):
         """Positionne les lignes de curseur, les bulles et le point sur la carte."""
         self._update_cursor_lines_only()
         self._update_cursor_markers_only()
+        self._update_track_cursor()
         self._update_cursor_texts_only()
+
+    def _update_track_cursor(self):
+        x = self._cursor_x
+        if x is None:
+            self.track_map.set_cursor(None)
+            return
+
+        if self.saved_view_active:
+            checked_index = 0
+            for i in range(self.lap_list.count()):
+                item = self.lap_list.item(i)
+                if item.checkState() != Qt.CheckState.Checked:
+                    continue
+                lap_id = item.data(256)
+                origin = item.data(257)
+                points = (self.live_saved_laps.get(lap_id, [])
+                          if origin == "Session"
+                          else self.imported_laps.get(lap_id, []))
+                color = self._lap_palette[
+                    checked_index % len(self._lap_palette)]
+                checked_index += 1
+                if not points:
+                    continue
+                source = (self._live_track_modes.get(lap_id, "iracing")
+                          if origin == "Session"
+                          else self._imported_track_mode.get(lap_id, "iracing"))
+                cursor_point = self._track_cursor_point(points, x, source)
+                self.track_map.set_cursor(cursor_point, color)
+                return
+            self.track_map.set_cursor(None)
+            return
+
+        cursor_point = (self._track_cursor_point(
+            self.current_lap_buffer, x, self._active_source)
+            if self._map_matches_live() else None)
+        self.track_map.set_cursor(cursor_point, self.live_col)
 
     def _update_cursor_markers_only(self):
         """Met à jour les points colorés du curseur sur chaque courbe visible."""
@@ -1886,6 +2300,8 @@ class MainWindow(QMainWindow):
     def _record_live_sample(self, data):
         row = dict(data)
         row["source"] = self._active_source
+        row.setdefault("lat", 0.0)
+        row.setdefault("lon", 0.0)
         row["wall_time"] = time.time()
         self._live_samples.append(row)
 
@@ -2030,6 +2446,8 @@ class MainWindow(QMainWindow):
                 f"📥 Import .ibt réussi : {filepath} — tours ajoutés: {added}")
 
             ibt.close()
+            if added:
+                self._auto_imported_ibts.add(str(filepath))
             try:
                 self._last_imported_ibt = str(filepath)
             except Exception:
@@ -2048,6 +2466,50 @@ class MainWindow(QMainWindow):
                     'frein', 'volant', 'rapport', 'rpm']
         try:
             df = self._read_samples_file(filepath)
+            live_export_columns = {
+                'lap_num', 'lap_time', 'lap_dist', 'speed', 'throttle',
+                'brake', 'gear', 'rpm', 'steer', 'lat', 'lon'
+            }
+            if live_export_columns.issubset(df.columns):
+                sessions, display, users, projections, track_names = {}, {}, {}, {}, {}
+                key, prev_group, prev_time = 0, None, None
+                for row in df.to_dict('records'):
+                    source = str(row.get('source', 'iracing')).lower()
+                    if source not in ('iracing', 'f1'):
+                        source = 'iracing'
+                    lap_num = row['lap_num']
+                    lap_time = float(row['lap_time'])
+                    group = (source, lap_num)
+                    if group != prev_group or lap_time < prev_time:
+                        key += 1
+                        sessions[key] = []
+                        display[key] = lap_num
+                        user = row.get('user_name', '')
+                        users[key] = '' if pd.isna(user) else str(user)
+                        projections[key] = source
+                        track = row.get('track_name')
+                        track_names[key] = (
+                            None if pd.isna(track) else str(track))
+                    track = row.get('track_name')
+                    if (not self._known_track_name(track_names[key])
+                            and self._known_track_name(track)):
+                        track_names[key] = track
+                    prev_group, prev_time = group, lap_time
+                    sessions[key].append((
+                        lap_time, float(row['speed']), float(row['throttle']),
+                        float(row['brake']), int(row['gear']),
+                        float(row['lap_dist']), float(row['rpm']),
+                        float(row['steer']), float(row['lat']), float(row['lon'])))
+
+                added = self._process_imported_sessions(
+                    sessions, {}, {}, {}, origin="Import",
+                    display_nums=display, user_names=users,
+                    projections=projections, track_names=track_names)
+                print(
+                    f"Import télémétrie réussi : {filepath} - tours ajoutés: {added}")
+                self.redraw_saved_laps()
+                return
+
             missing = [c for c in required if c not in df.columns]
             if missing:
                 print(
@@ -2056,8 +2518,9 @@ class MainWindow(QMainWindow):
             # Position absente (ex. CSV sans position_x/z) : la carte ignore les points à 0
             has_pos = 'position_x' in df.columns and 'position_z' in df.columns
 
-            sessions, display, users = {}, {}, {}
+            sessions, display, users, track_names = {}, {}, {}, {}
             key, prev_group, prev_time = 0, None, None
+            # position_x/z sont en mètres (même convention que la source F1)
             for row in df.itertuples(index=False):
                 group = (row.pilote, row.tour)
                 if group != prev_group or row.temps_ms < prev_time:
@@ -2065,6 +2528,10 @@ class MainWindow(QMainWindow):
                     sessions[key] = []
                     display[key] = row.tour
                     users[key] = str(row.pilote)
+                    track = getattr(row, 'track_name', None)
+                    if pd.isna(track):
+                        track = self.current_track
+                    track_names[key] = str(track) if track else None
                 prev_group, prev_time = group, row.temps_ms
                 # Même format que l'import .ibt : temps en s, gaz/frein en %, volant en degrés
                 sessions[key].append((
@@ -2077,7 +2544,8 @@ class MainWindow(QMainWindow):
                     float(row.position_x) if has_pos else 0.0))
 
             added = self._process_imported_sessions(
-                sessions, {}, {}, {}, origin="Import", display_nums=display, user_names=users)
+                sessions, {}, {}, {}, origin="Import", display_nums=display,
+                user_names=users, projection="f1", track_names=track_names)
             print(
                 f"Import CSV/Excel réussi : {filepath} - tours ajoutés: {added}")
             self.redraw_saved_laps()
@@ -2086,9 +2554,10 @@ class MainWindow(QMainWindow):
 
     def _read_samples_file(self, filepath):
         if Path(filepath).suffix.lower() == '.xlsx':
-            sheets = pd.ExcelFile(filepath).sheet_names
-            sheet = 'Echantillons' if 'Echantillons' in sheets else sheets[0]
-            return pd.read_excel(filepath, sheet_name=sheet)
+            with pd.ExcelFile(filepath) as workbook:
+                sheet = ('Echantillons' if 'Echantillons' in workbook.sheet_names
+                         else workbook.sheet_names[0])
+                return pd.read_excel(workbook, sheet_name=sheet)
         with open(filepath, encoding='utf-8-sig') as f:
             header = f.readline()
         # Export Excel en français : séparateur « ; » et décimale « , »
@@ -2121,6 +2590,9 @@ class MainWindow(QMainWindow):
             # ne rien faire si on ne connaît pas encore le début de session
             if self.session_start_epoch is None:
                 return
+            session_start = self.session_start_epoch
+            track_identity = self._known_track_identity
+            imports_generation = self._imports_generation
             d = Path(self.session_telemetry_dir)
             if not d.exists():
                 return
@@ -2133,7 +2605,7 @@ class MainWindow(QMainWindow):
             tol = 10.0
             for p in ibt_files:
                 s = str(p)
-                if s == self._last_imported_ibt:
+                if s == self._last_imported_ibt or s in self._auto_imported_ibts:
                     continue
                 try:
                     from irsdk import IBT
@@ -2148,13 +2620,21 @@ class MainWindow(QMainWindow):
                     ibt.close()
                     if hdr_start is None:
                         continue
-                    if abs(hdr_start - float(self.session_start_epoch)) <= tol:
+                    if (abs(hdr_start - float(session_start)) <= tol
+                            and self._imports_generation == imports_generation):
                         print(f"Auto-import .ibt (session match) : {s}")
 
                         def do_import():
-                            self.import_laps_from_excel_manual(s)
+                            if (self.session_start_epoch == session_start
+                                    and self._known_track_identity == track_identity
+                                    and self._imports_generation == imports_generation):
+                                self.import_laps_from_excel_manual(s)
+                        self._auto_imported_ibts.add(s)
                         QTimer.singleShot(10, do_import)
-                        self._last_imported_ibt = s
+                        if (self.session_start_epoch == session_start
+                                and self._known_track_identity == track_identity
+                                and self._imports_generation == imports_generation):
+                            self._last_imported_ibt = s
                         break
                 except Exception as e:
                     print(f"Erreur lecture header .ibt {s}: {e}")
