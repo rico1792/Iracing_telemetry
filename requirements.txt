@@ -10,6 +10,7 @@ pyparsing==3.3.2
 PyQt6==6.11.0
 PyQt6-Qt6==6.11.1
 PyQt6_sip==13.11.1
+pyqtgraph==0.13.7
 python-dateutil==2.9.0.post0
 PythonQwt==0.15.0
 QtPy==2.4.3

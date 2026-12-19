@@ -6,7 +6,7 @@ inversé à l'écran (vers le haut), comme dans le dashboard F125.
 import math
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (QHBoxLayout, QPushButton, QSizePolicy,
                              QVBoxLayout, QWidget)
 
@@ -79,7 +79,18 @@ class TrackMapWidget(QWidget):
         self._zoom = 1.0
         self._pan = QPointF()
         self._drag_pos = None
+        self._background = None
+        self._background_dpr = None
+        self._cached_projector = None
         self.setToolTip("Molette : zoomer ; glisser : déplacer la carte")
+
+    def _invalidate_background(self):
+        self._background = None
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._invalidate_background()
 
     def sizeHint(self):
         return QSize(260, 260)
@@ -93,31 +104,31 @@ class TrackMapWidget(QWidget):
     def set_base(self, points: list):
         """Définit le tracé de référence pour les pistes sans fond statique."""
         self._base = points
-        self.update()
+        self._invalidate_background()
 
     def set_boundaries(self, outer, inner):
         """Définit les limites statiques du circuit, de l'extérieur vers l'intérieur."""
         self._boundaries = tuple(
             points for points in (outer, inner)
             if points is not None and len(points) >= 3)
-        self.update()
+        self._invalidate_background()
 
     def set_live(self, points: list, current):
         """Définit le tour en cours et la position courante (ou None)."""
         self._live = points
         self._current = current
-        self.update()
+        self._invalidate_background()
 
     def set_overlays(self, overlays: list):
         """Définit les trajectoires affichées avec leur couleur."""
         self._overlays = overlays
-        self.update()
+        self._invalidate_background()
 
     def set_markers(self, start, sectors: list):
         """Définit la ligne de départ/arrivée et les repères de secteurs."""
         self._start = start
         self._sectors = sectors
-        self.update()
+        self._invalidate_background()
 
     def set_cursor(self, point, color=None):
         """Positionne le curseur synchronisé avec les graphiques."""
@@ -141,7 +152,7 @@ class TrackMapWidget(QWidget):
     def reset_zoom(self):
         self._zoom = 1.0
         self._pan = QPointF()
-        self.update()
+        self._invalidate_background()
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
@@ -156,7 +167,7 @@ class TrackMapWidget(QWidget):
             anchor = event.position() - center
             self._pan = anchor - (anchor - self._pan) * (zoom / self._zoom)
             self._zoom = zoom
-            self.update()
+            self._invalidate_background()
         event.accept()
 
     def mousePressEvent(self, event):
@@ -170,7 +181,7 @@ class TrackMapWidget(QWidget):
         if self._drag_pos is not None:
             self._pan += event.position() - self._drag_pos
             self._drag_pos = event.position()
-            self.update()
+            self._invalidate_background()
             event.accept()
         else:
             super().mouseMoveEvent(event)
@@ -210,7 +221,24 @@ class TrackMapWidget(QWidget):
         return path
 
     def paintEvent(self, _event):
+        dpr = self.devicePixelRatioF()
+        if self._background is None or self._background_dpr != dpr:
+            pixmap = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+            pixmap.setDevicePixelRatio(dpr)
+            self._background = pixmap
+            self._background_dpr = dpr
+            self._paint_background(pixmap)
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.drawPixmap(0, 0, self._background)
+        if self._cursor is not None and self._cached_projector is not None:
+            painter.setPen(QPen(QColor("#ffffff"), 1.5))
+            painter.setBrush(QColor(self._cursor_color))
+            painter.drawEllipse(self._cached_projector(*self._cursor), 5, 5)
+        painter.end()
+
+    def _paint_background(self, pixmap):
+        painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), QColor(self.BG_COLOR))
         painter.setPen(QColor(self.BORDER_COLOR))
@@ -223,6 +251,7 @@ class TrackMapWidget(QWidget):
                            for point in points]
         ref = self._base + self._live + overlay_points + boundary_points
         if len(ref) < 2:
+            self._cached_projector = None
             painter.setPen(QColor(self.TEXT_COLOR))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
                              "Tracé en attente")
@@ -230,6 +259,7 @@ class TrackMapWidget(QWidget):
             return
 
         to_px = self._projector(ref)
+        self._cached_projector = to_px
         cap = Qt.PenCapStyle.RoundCap
         join = Qt.PenJoinStyle.RoundJoin
 
@@ -293,10 +323,5 @@ class TrackMapWidget(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(self.DOT_COLOR))
             painter.drawEllipse(to_px(*self._current), 4, 4)
-
-        if self._cursor is not None:
-            painter.setPen(QPen(QColor("#ffffff"), 1.5))
-            painter.setBrush(QColor(self._cursor_color))
-            painter.drawEllipse(to_px(*self._cursor), 5, 5)
 
         painter.end()

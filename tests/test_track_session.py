@@ -8,7 +8,8 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, QPointF, Qt
-from PyQt6.QtGui import QMouseEvent, QWheelEvent
+from PyQt6.QtGui import QColor, QMouseEvent, QWheelEvent
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from telemetry_ui import MainWindow
@@ -47,6 +48,225 @@ class TrackSessionTests(unittest.TestCase):
         for data in (sample(), sample(lap_time=1), sample(lap_time=12),
                      sample(lap=2)):
             self.window._on_f1_data(data)
+
+    def test_track_cursor_cache_tracks_new_samples_and_resets(self):
+        window = self.window
+        points = window.current_lap_buffer
+        points.extend([
+            (1, 0, 0, 0, 0, 10, 0, 0, 100, 200),
+            (2, 0, 0, 0, 0, 20, 0, 0, 110, 220),
+        ])
+        self.assertEqual(window._track_cursor_point(points, 1.5, "f1"),
+                         (210.0, 105.0))
+        cache = window._track_cursor_cache
+        window._track_cursor_point(points, 1.75, "f1")
+        self.assertIs(window._track_cursor_cache, cache)
+        points.append((3, 0, 0, 0, 0, 30, 0, 0, 120, 240))
+        self.assertEqual(window._track_cursor_point(points, 2.5, "f1"),
+                         (230.0, 115.0))
+        window._reset_lap_buffers()
+        points.extend([
+            (1, 0, 0, 0, 0, 10, 0, 0, 300, 400),
+            (2, 0, 0, 0, 0, 20, 0, 0, 310, 420),
+        ])
+        self.assertEqual(window._track_cursor_point(points, 1.5, "f1"),
+                         (410.0, 305.0))
+
+    def test_graph_mouse_synchronizes_cursor_map_and_zoom(self):
+        window = self.window
+        points = [(1, 100, 30, 20, 2, 10, 3000, 0, 100, 200),
+                  (11, 200, 80, 60, 4, 110, 7000, 20, 110, 220)]
+        window._process_imported_sessions(
+            {1: points}, {}, projection="f1", track_name="Monaco")
+        window.lap_list.item(0).setCheckState(Qt.CheckState.Checked)
+        window.resize(1200, 900)
+        window.show()
+        self.app.processEvents()
+        window.ax_speed.set_xlim(2, 10)
+        for axes in window.all_axes:
+            self.assertAlmostEqual(axes.get_xlim()[0], 2)
+            self.assertAlmostEqual(axes.get_xlim()[1], 10)
+        panel = window._panel_by_key["speed"]
+        actions = {action.text(): action for action in panel.toolbar.actions()}
+        actions["Précédent"].trigger()
+        self.assertNotEqual(tuple(window.ax_speed.get_xlim()), (2, 10))
+        actions["Suivant"].trigger()
+        self.assertEqual(tuple(window.ax_speed.get_xlim()), (2, 10))
+        view = panel.axes.item.getViewBox()
+        scene_pos = view.mapViewToScene(QPointF(6, 150))
+        mouse_pos = panel.canvas.mapFromScene(scene_pos)
+        QTest.mouseMove(panel.canvas.viewport(), mouse_pos)
+        QTest.qWait(40)
+        self.assertAlmostEqual(window._cursor_x, 6, delta=0.1)
+        for axes, line in window.cursor_lines.items():
+            self.assertTrue(line.item.isVisible())
+            self.assertAlmostEqual(line.item.value(), window._cursor_x)
+            self.assertTrue(window.cursor_markers[axes])
+        self.assertAlmostEqual(window.track_map._cursor[0], 212, delta=0.2)
+        self.assertAlmostEqual(window.track_map._cursor[1], 106, delta=0.2)
+        old_line = window.cursor_lines[window.ax_speed].item
+        QTest.mouseMove(panel.canvas.viewport(), mouse_pos + QPoint(40, 0))
+        QTest.qWait(40)
+        self.assertIs(window.cursor_lines[window.ax_speed].item, old_line)
+        self.assertGreater(window._cursor_x, 6)
+        old_y_range = tuple(window.ax_speed.get_ylim())
+        panel._home()
+        self.assertLess(window.ax_speed.get_xlim()[0], 1)
+        self.assertGreater(window.ax_speed.get_xlim()[1], 9)
+        self.assertEqual(tuple(window.ax_speed.get_ylim()), old_y_range)
+        window._toggle_chart_detached("speed")
+        self.app.processEvents()
+        self.assertIn("speed", window._detached_windows)
+        window._toggle_chart_detached("speed")
+        self.app.processEvents()
+        self.assertNotIn("speed", window._detached_windows)
+        self.assertIs(window._panel_by_key["speed"], panel)
+
+    def test_pedal_visibility_and_saved_lap_styles(self):
+        window = self.window
+        points = [(0, 100, 30, 20, 2, 0, 3000, 0, 100, 200),
+                  (10, 200, 80, 60, 4, 100, 7000, 20, 110, 220)]
+        window._process_imported_sessions(
+            {1: points}, {}, projection="f1", track_name="Monaco")
+        window.lap_list.item(0).setCheckState(Qt.CheckState.Checked)
+        lines = next(iter(window.saved_lap_lines.values()))
+        self.assertEqual(lines[1].item.opts["pen"].style(), Qt.PenStyle.SolidLine)
+        self.assertEqual(lines[2].item.opts["pen"].style(), Qt.PenStyle.CustomDashLine)
+        self.assertEqual(lines[1].get_color(), lines[0].get_color())
+        throttle_color = QColor(lines[1].get_color())
+        brake_color = QColor(lines[2].get_color())
+        self.assertAlmostEqual(throttle_color.hueF(), brake_color.hueF(), delta=0.01)
+        self.assertLess(brake_color.value(), throttle_color.value())
+        legend_items = window.ax_ab._legend.items
+        self.assertEqual(legend_items[1][0].item.opts["pen"].dashPattern(),
+                         lines[2].item.opts["pen"].dashPattern())
+        window._cursor_x = 5
+        window._update_cursor()
+        self.assertIn(lines[2], window.cursor_markers[window.ax_ab])
+        window.chk_brake.setChecked(False)
+        self.assertFalse(lines[2].get_visible())
+        self.assertTrue(lines[1].get_visible())
+        self.assertNotIn(lines[2], window.cursor_markers[window.ax_ab])
+        window.chk_brake.setChecked(True)
+        self.assertTrue(lines[2].get_visible())
+        window.lap_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+        self.assertFalse(window.cursor_markers[window.ax_ab])
+
+    def test_distance_mode_updates_curves_and_map_cursor(self):
+        window = self.window
+        points = [(0, 100, 30, 20, 2, 0, 3000, 0, 100, 200),
+                  (10, 200, 80, 60, 4, 100, 7000, 20, 110, 220)]
+        window._process_imported_sessions(
+            {1: points}, {}, projection="f1", track_name="Monaco")
+        window.lap_list.item(0).setCheckState(Qt.CheckState.Checked)
+        window.radio_dist.setChecked(True)
+        window._cursor_x = 50
+        window._update_cursor()
+        self.assertEqual(window.track_map._cursor, (210.0, 105.0))
+        line = next(iter(window.saved_lap_lines.values()))[0]
+        self.assertEqual(list(line.get_xdata()), [0, 100])
+        marker = window.cursor_markers[window.ax_speed][line]
+        self.assertAlmostEqual(marker.get_ydata()[0], 150)
+
+    def test_comparison_keeps_lap_colors_and_distinct_pedal_styles(self):
+        window = self.window
+        points = [(0, 100, 30, 20, 2, 0, 3000, 0, 100, 200),
+                  (10, 200, 80, 60, 4, 100, 7000, 20, 110, 220)]
+        window._process_imported_sessions(
+            {1: points, 2: points}, {}, projection="f1", track_name="Monaco")
+        for i in range(2):
+            window.lap_list.item(i).setCheckState(Qt.CheckState.Checked)
+        laps = list(window.saved_lap_lines.values())
+        self.assertNotEqual(laps[0][0].get_color(), laps[1][0].get_color())
+        for speed, throttle, brake, *_ in laps:
+            self.assertEqual(speed.get_color(), throttle.get_color())
+            self.assertAlmostEqual(QColor(speed.get_color()).hueF(),
+                                   QColor(brake.get_color()).hueF(), delta=0.01)
+            self.assertEqual(throttle.item.opts["pen"].style(), Qt.PenStyle.SolidLine)
+            self.assertEqual(brake.item.opts["pen"].style(), Qt.PenStyle.CustomDashLine)
+        self.assertEqual(window.line_brake.item.opts["pen"].style(),
+                         Qt.PenStyle.CustomDashLine)
+
+    def test_saved_curve_cache_tracks_zoom_without_losing_data(self):
+        window = self.window
+        points = [(i, 100 + i / 10, 30, 20, 2, i * 10, 3000, 0,
+                   100 + i / 10, 200 + i / 10) for i in range(1000)]
+        window._process_imported_sessions(
+            {1: points}, {}, projection="f1", track_name="Monaco")
+        window.lap_list.item(0).setCheckState(Qt.CheckState.Checked)
+        window.show()
+        self.app.processEvents()
+        line = next(iter(window.saved_lap_lines.values()))[0]
+        for lo, hi in ((200, 300), (600, 700)):
+            window.ax_speed.set_xlim(lo, hi)
+            self.app.processEvents()
+            x, _ = line.item.getData()
+            self.assertLessEqual(x[0], lo)
+            self.assertGreaterEqual(x[-1], hi)
+            self.assertLess(len(x), len(points))
+            window._cursor_x = (lo + hi) / 2
+            window._update_cursor()
+            marker = window.cursor_markers[window.ax_speed][line]
+            self.assertAlmostEqual(marker.get_ydata()[0], 100 + (lo + hi) / 20)
+        self.assertEqual(len(line.get_xdata()), len(points))
+
+        unsorted, = window.ax_speed.plot(
+            [0, 10, 5, 15], [1, 2, 3, 4], color="#123456", static=True)
+        self.assertFalse(unsorted.item.opts["clipToView"])
+
+    def test_graph_export_saves_png_and_reports_write_failure(self):
+        points = [(0, 100, 30, 20, 2, 0, 3000, 0, 100, 200),
+                  (10, 200, 80, 60, 4, 100, 7000, 20, 110, 220)]
+        self.window._process_imported_sessions(
+            {1: points}, {}, projection="f1", track_name="Monaco")
+        self.window.lap_list.item(0).setCheckState(Qt.CheckState.Checked)
+        panel = self.window._panel_by_key["speed"]
+        curve = next(iter(self.window.saved_lap_lines.values()))[0].item.curve
+        cache_mode = curve.cacheMode()
+        self.window.show()
+        self.app.processEvents()
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "graph")
+            with patch("chart_panel.QFileDialog.getSaveFileName",
+                       return_value=(path, "PNG (*.png)")):
+                panel._save_image()
+            self.assertTrue(Path(path + ".png").is_file())
+            for selection, extension in (("SVG (*.svg)", ".svg"),
+                                         ("PDF (*.pdf)", ".pdf")):
+                with patch("chart_panel.QFileDialog.getSaveFileName",
+                           return_value=(path, selection)), patch(
+                               "chart_panel.QMessageBox.critical") as error:
+                    panel._save_image()
+                    error.assert_not_called()
+                self.assertGreater(Path(path + extension).stat().st_size, 100)
+                self.assertEqual(curve.cacheMode(), cache_mode)
+            self.assertNotIn("<image", Path(path + ".svg").read_text(encoding="utf-8"))
+            with patch("chart_panel.QFileDialog.getSaveFileName",
+                       return_value=(path, "PNG (*.png)")), patch(
+                           "chart_panel.ImageExporter.export",
+                           return_value=False), patch(
+                               "chart_panel.QMessageBox.critical") as error:
+                panel._save_image()
+                error.assert_called_once()
+
+    def test_track_map_cursor_reuses_static_background(self):
+        widget = TrackMapWidget()
+        widget.resize(300, 300)
+        widget.set_base([(0, 0), (100, 100)])
+        widget.set_overlays([([(0, 0), (100, 100)], "#ff0000")])
+        widget.show()
+        self.app.processEvents()
+        widget.set_cursor((25, 25))
+        first = widget.grab().toImage()
+        background = widget._background
+        widget.set_cursor((75, 75))
+        second = widget.grab().toImage()
+        self.assertIs(widget._background, background)
+        self.assertNotEqual(first, second)
+        widget.set_live([(0, 0), (100, 0)], (100, 0))
+        self.assertIsNone(widget._background)
+        widget.grab()
+        self.assertIsNot(widget._background, background)
 
     def test_pause_and_unknown_track_keep_monaco_and_selected_lap(self):
         self.save_lap()
