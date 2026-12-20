@@ -12,7 +12,7 @@ from PyQt6.QtGui import QColor, QMouseEvent, QWheelEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
-from telemetry_ui import MainWindow
+from telemetry_ui import MainWindow, _suppress_throttle_glitches
 from track_map_widget import TrackMapWidget
 
 
@@ -653,6 +653,24 @@ class TrackSessionTests(unittest.TestCase):
         self.window.track_map_panel.reset_zoom_button.click()
         self.assertEqual(widget._zoom, 1)
         self.assertEqual(widget._projector(ref)(*point), before)
+
+
+class ThrottleGlitchTests(unittest.TestCase):
+    def test_short_throttle_spike_under_brake_is_removed(self):
+        throttle = [0, 0, 77, 16, 0, 0]
+        brake = [60, 60, 60, 60, 60, 60]
+        self.assertEqual(_suppress_throttle_glitches(throttle, brake),
+                         [0, 0, 0, 0, 0, 0])
+
+    def test_spike_without_brake_is_kept(self):
+        throttle = [0, 0, 77, 0, 0]
+        brake = [0, 0, 0, 0, 0]
+        self.assertEqual(_suppress_throttle_glitches(throttle, brake), throttle)
+
+    def test_sustained_throttle_under_brake_is_kept(self):
+        throttle = [0, 40, 40, 40, 0]
+        brake = [60, 60, 60, 60, 60]
+        self.assertEqual(_suppress_throttle_glitches(throttle, brake), throttle)
 
 
 if __name__ == "__main__":

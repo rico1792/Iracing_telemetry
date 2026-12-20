@@ -70,6 +70,27 @@ def _data_bounds(values):
     return float(arr.min()), float(arr.max())
 
 
+def _suppress_throttle_glitches(throttle, brake, max_len=2, eps=5.0):
+    """Remplace les pics d'accélérateur très courts (<= max_len échantillons) pendant un freinage.
+
+    Valeurs en %. Le pic est remplacé par le plus bas de ses deux voisins.
+    """
+    th = list(throttle)
+    n = len(th)
+    i = 0
+    while i < n:
+        if th[i] <= eps:
+            i += 1
+            continue
+        j = i
+        while j < n and th[j] > eps:
+            j += 1
+        if (j - i) <= max_len and i > 0 and j < n and max(brake[i:j]) > eps:
+            th[i:j] = [min(th[i - 1], th[j])] * (j - i)
+        i = j
+    return th
+
+
 def _merge_bounds(bounds, values):
     """Fusionne les bornes existantes avec celles de `values`."""
     new = _data_bounds(values)
@@ -1719,8 +1740,10 @@ class MainWindow(QMainWindow):
                 continue
 
             start = pts[0][0]
-            norm = [(p[0]-start, p[1], p[2], p[3], p[4], p[5],
-                     p[6], p[7], p[8], p[9]) for p in pts]
+            throttle_clean = _suppress_throttle_glitches(
+                [p[2] for p in pts], [p[3] for p in pts])
+            norm = [(p[0]-start, p[1], throttle_clean[k], p[3], p[4], p[5],
+                     p[6], p[7], p[8], p[9]) for k, p in enumerate(pts)]
             duration = norm[-1][0]
 
             labels = []
