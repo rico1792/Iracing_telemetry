@@ -856,27 +856,28 @@ class MainWindow(QMainWindow):
         self._auto_imported_ibts.clear()
         self._imports_generation += 1
 
-    def _project_track_point(self, lat, lon, source=None):
+    def _project_track_point(self, lat, lon, source=None, origin=None):
         # F1 : lat/lon transportent Z/X du monde (mètres) ; iRacing : degrés GPS
         if (source or self._active_source) == "f1":
             return (lon, lat)
-        meters_per_degree = 111_320.0
-        return (lon * math.cos(math.radians(lat)) * meters_per_degree,
-                lat * meters_per_degree)
+        # Projection locale (Lat0, Lon0) : cos(Lat0) constant pour garder les proportions.
+        lat0, lon0 = origin if origin is not None else (lat, lon)
+        x = (lon - lon0) * math.cos(math.radians(lat0)) * 111_320.0
+        y = (lat - lat0) * 110_540.0
+        return (x, y)
 
     def _track_points(self, buffer, source=None):
         source = source or self._active_source
-        pts = []
-        for row in buffer:
-            lat, lon = row[8], row[9]
-            if (not math.isfinite(lat) or not math.isfinite(lon)
-                    or (lat == 0.0 and lon == 0.0)):
-                continue
-            pts.append(self._project_track_point(lat, lon, source))
-        if pts and source != "f1":
-            origin_x, origin_y = pts[0]
-            pts = [(x - origin_x, y - origin_y) for x, y in pts]
-        return pts
+        valid = [
+            (row[8], row[9]) for row in buffer
+            if math.isfinite(row[8]) and math.isfinite(row[9])
+            and not (row[8] == 0.0 and row[9] == 0.0)
+        ]
+        if not valid:
+            return []
+        origin = valid[0]
+        return [self._project_track_point(lat, lon, source, origin)
+                for lat, lon in valid]
 
     def _update_track_map_boundaries(self, source=None, track_name=None):
         source = source if source is not None else (self._active_source or "")
@@ -957,11 +958,8 @@ class MainWindow(QMainWindow):
 
         lat = float(np.interp(x, xs, values[:, 1]))
         lon = float(np.interp(x, xs, values[:, 2]))
-        point = self._project_track_point(lat, lon, source)
-        if source == "f1":
-            return point
-        origin = self._project_track_point(values[0, 1], values[0, 2], source)
-        return (point[0] - origin[0], point[1] - origin[1])
+        origin = (values[0, 1], values[0, 2])
+        return self._project_track_point(lat, lon, source, origin)
 
     def _set_track_base(self, buffer):
         self._track_base_points = self._track_points(buffer)
