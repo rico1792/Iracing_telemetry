@@ -549,6 +549,7 @@ class TrackSessionTests(unittest.TestCase):
         window._cursor_x = 1
         window._update_track_cursor()
         self.assertEqual(window._track_map_identity, ("f1", "monaco"))
+        self.assertFalse(window.track_map._invert_y)
         self.assertTrue(window.track_map._boundaries)
         self.assertFalse(window.track_map._overlays)
         self.assertFalse(window.track_map._live)
@@ -594,6 +595,14 @@ class TrackSessionTests(unittest.TestCase):
         widget.set_live([(0, 100), (100, 100)], None)
         image = widget.grab().toImage()
         self.assertEqual(image.pixelColor(150, 288).name(), "#ffffff")
+
+    def test_y_axis_can_be_shown_without_inversion(self):
+        widget = TrackMapWidget()
+        widget.resize(300, 300)
+        ref = [(0, 0), (0, 100)]
+        inverted = widget._projector(ref)(0, 100).y()
+        widget.set_invert_y(False)
+        self.assertGreater(widget._projector(ref)(0, 100).y(), inverted)
 
     def test_restart_discards_partial_lap_but_preserves_track_and_saved_laps(self):
         self.save_lap()

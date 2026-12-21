@@ -1,7 +1,9 @@
 """Mini-carte du circuit avec fond de piste et trajectoires superposées.
 
-Les points sont des couples (x, y) déjà projetés par l'appelant. L'axe Y est
-inversé à l'écran (vers le haut), comme dans le dashboard F125.
+Les points sont des couples (x, y) déjà projetés par l'appelant. Par défaut,
+l'axe Y est inversé à l'écran (vers le haut), comme dans le dashboard F125 ;
+`set_invert_y(False)` désactive cette inversion (utilisé pour F1, dont le repère
+monde Z est orienté à l'opposé).
 """
 import math
 
@@ -82,7 +84,14 @@ class TrackMapWidget(QWidget):
         self._background = None
         self._background_dpr = None
         self._cached_projector = None
+        self._invert_y = True
         self.setToolTip("Molette : zoomer ; glisser : déplacer la carte")
+
+    def set_invert_y(self, invert: bool):
+        """Choisit si l'axe Y des points est affiché vers le haut (inversé)."""
+        if self._invert_y != invert:
+            self._invert_y = invert
+            self._invalidate_background()
 
     def _invalidate_background(self):
         self._background = None
@@ -207,8 +216,9 @@ class TrackMapWidget(QWidget):
 
         def to_px(x: float, y: float) -> QPointF:
             center = QPointF(self.width() / 2, self.height() / 2)
+            y_offset = (max_y - y) if self._invert_y else (y - min_y)
             point = QPointF(off_x + (x - min_x) * scale,
-                            off_y + (max_y - y) * scale)
+                            off_y + y_offset * scale)
             return center + (point - center) * self._zoom + self._pan
         return to_px
 

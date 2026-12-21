@@ -888,6 +888,8 @@ class MainWindow(QMainWindow):
 
         if self._track_map_identity is not None:
             self.track_map.reset_zoom()
+        # Les points F1 (X, Z du monde) s'affichent sans inversion pour une vue du dessus fidèle.
+        self.track_map.set_invert_y(identity[0] != "f1")
         boundaries = get_track_boundaries(source, track_name)
         if boundaries is None:
             self.track_map.set_boundaries(None, None)
